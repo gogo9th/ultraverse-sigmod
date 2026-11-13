@@ -94,6 +94,8 @@ namespace ultraverse::state::v2 {
 
         bool performBenchInsert() const;
         void setPerformBenchInsert(bool performBenchInsert);
+        bool disableRowPruning() const { return _disableRowPruning; }
+        void setDisableRowPruning(bool value) { _disableRowPruning = value; }
         
         RangeComparisonMethod rangeComparisonMethod() const;
         void setRangeComparisonMethod(RangeComparisonMethod rangeComparisonMethod);
@@ -148,6 +150,7 @@ namespace ultraverse::state::v2 {
         bool _executeReplaceQuery;
 
         bool _performBenchInsert;
+        bool _disableRowPruning = false;
         
         int _threadNum;
         

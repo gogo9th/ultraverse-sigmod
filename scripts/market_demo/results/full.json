@@ -1,0 +1,172 @@
+{
+  "input": {
+    "path": "/home/skyer/ultraverse-sigmod/marketDataGen/simulation.duckdb",
+    "sha256": "f0af22894a9466a8287622dc29cbf7668308abbbec32c24edb9145cccc7b0830",
+    "steps": 0,
+    "market_rows": 4000,
+    "producer_rows": 51006,
+    "consumer_rows": 100000,
+    "call_count": 163007
+  },
+  "target_gid": 0,
+  "reused_completed_full_replay": true,
+  "timings_wall_seconds": {
+    "mysql-initialize": 5.079125249999379,
+    "mysql-account": 0.017217560000062804,
+    "schema": 0.09629010000026028,
+    "procpatcher": 0.12770268199983548,
+    "procedures": 0.019525529999555147,
+    "workload": 364.83876403500017,
+    "statelogd": 8.471666716000072,
+    "protoc": 0.008197598000151629,
+    "make-cluster": 38.570503422999536,
+    "full": 403.91286925199984,
+    "restore-column": 2.266129178000483,
+    "column-prepare": 4.788330538000082,
+    "column-replay": 885.7164218979997,
+    "restore-resume": 1.8406821309999941,
+    "restore-combined": 1.7474447399999917,
+    "combined-prepare": 5.302524076999362,
+    "combined-replay": 12.08609218699985
+  },
+  "results": {
+    "full": {
+      "executedGidCount": 163006,
+      "executionTime": 402.67611879,
+      "intermediateDBName": "ult_intermediate_1794577674_85558",
+      "operationType": "EXECUTE",
+      "preReplayGidCount": 0,
+      "sqlLoadTime": 1.197064122,
+      "threadNum": 4
+    },
+    "column": {
+      "prepare": {
+        "executionTime": 1.652052793,
+        "intermediateDBName": "ult_intermediate_1794578571_87544",
+        "operationType": "PREPARE",
+        "replaceQuery": "USE market_demo;\nSET FOREIGN_KEY_CHECKS=0;\nDELETE FROM revenue WHERE ((revenue.segment_id=1 OR revenue.segment_id=1) OR (revenue.segment_id=1));\nREPLACE INTO revenue SELECT * FROM __INTERMEDIATE_DB__.revenue WHERE ((revenue.segment_id=1 OR revenue.segment_id=1) OR (revenue.segment_id=1));\nDELETE FROM producer_settlement WHERE ((producer_settlement.segment_id=1 OR producer_settlement.segment_id=1) OR (producer_settlement.segment_id=1));\nREPLACE INTO producer_settlement SELECT * FROM __INTERMEDIATE_DB__.producer_settlement WHERE ((producer_settlement.segment_id=1 OR producer_settlement.segment_id=1) OR (producer_settlement.segment_id=1));\nDELETE FROM consumer_settlement WHERE ((consumer_settlement.segment_id=1 OR consumer_settlement.segment_id=1) OR (consumer_settlement.segment_id=1));\nREPLACE INTO consumer_settlement SELECT * FROM __INTERMEDIATE_DB__.consumer_settlement WHERE ((consumer_settlement.segment_id=1 OR consumer_settlement.segment_id=1) OR (consumer_settlement.segment_id=1));\nDELETE FROM market WHERE ((market.segment_id=1 OR market.segment_id=1) OR (market.segment_id=1));\nREPLACE INTO market SELECT * FROM __INTERMEDIATE_DB__.market WHERE ((market.segment_id=1 OR market.segment_id=1) OR (market.segment_id=1));\nSET FOREIGN_KEY_CHECKS=1;\n",
+        "replayGidCount": 159006,
+        "rollbackGids": [
+          0
+        ],
+        "selectionCounts": {
+          "columnRelatedRowSelected": 0,
+          "columnRelatedRowSkipped": 0,
+          "columnUnrelatedNoKeySkipped": 4000,
+          "columnUnrelatedReconstructionSelected": 1,
+          "rowPruningDisabledSelected": 159005,
+          "target": 1
+        },
+        "sqlLoadTime": 2.051628041,
+        "threadNum": 4,
+        "totalCount": 163007
+      },
+      "execute": {
+        "executedGidCount": 159006,
+        "executionTime": 875.31767808,
+        "intermediateDBName": "ult_intermediate_1794578576_87569",
+        "operationType": "EXECUTE",
+        "preReplayGidCount": 0,
+        "sqlLoadTime": 2.219110874,
+        "threadNum": 4
+      },
+      "tables": {
+        "market": {
+          "rows": 4000,
+          "mismatch_count": 0,
+          "examples": []
+        },
+        "producer_settlement": {
+          "rows": 51006,
+          "mismatch_count": 0,
+          "examples": []
+        },
+        "consumer_settlement": {
+          "rows": 100000,
+          "mismatch_count": 0,
+          "examples": []
+        },
+        "revenue": {
+          "rows": 4000,
+          "mismatch_count": 0,
+          "examples": []
+        },
+        "volume_stats": {
+          "rows": 4000,
+          "mismatch_count": 0,
+          "examples": []
+        }
+      },
+      "selected_by_procedure": {
+        "SettleProducer": 51006,
+        "SettleConsumer": 100000,
+        "RefreshRevenue": 4000,
+        "CopyMarketVolume": 4000
+      }
+    },
+    "combined": {
+      "prepare": {
+        "executionTime": 2.234848712,
+        "intermediateDBName": "ult_intermediate_1794579465_88925",
+        "operationType": "PREPARE",
+        "replaceQuery": "USE market_demo;\nSET FOREIGN_KEY_CHECKS=0;\nDELETE FROM revenue WHERE ((revenue.segment_id=1 OR revenue.segment_id=1) OR (revenue.segment_id=1));\nREPLACE INTO revenue SELECT * FROM __INTERMEDIATE_DB__.revenue WHERE ((revenue.segment_id=1 OR revenue.segment_id=1) OR (revenue.segment_id=1));\nDELETE FROM producer_settlement WHERE ((producer_settlement.segment_id=1 OR producer_settlement.segment_id=1) OR (producer_settlement.segment_id=1));\nREPLACE INTO producer_settlement SELECT * FROM __INTERMEDIATE_DB__.producer_settlement WHERE ((producer_settlement.segment_id=1 OR producer_settlement.segment_id=1) OR (producer_settlement.segment_id=1));\nDELETE FROM consumer_settlement WHERE ((consumer_settlement.segment_id=1 OR consumer_settlement.segment_id=1) OR (consumer_settlement.segment_id=1));\nREPLACE INTO consumer_settlement SELECT * FROM __INTERMEDIATE_DB__.consumer_settlement WHERE ((consumer_settlement.segment_id=1 OR consumer_settlement.segment_id=1) OR (consumer_settlement.segment_id=1));\nDELETE FROM market WHERE ((market.segment_id=1 OR market.segment_id=1) OR (market.segment_id=1));\nREPLACE INTO market SELECT * FROM __INTERMEDIATE_DB__.market WHERE ((market.segment_id=1 OR market.segment_id=1) OR (market.segment_id=1));\nSET FOREIGN_KEY_CHECKS=1;\n",
+        "replayGidCount": 37,
+        "rollbackGids": [
+          0
+        ],
+        "selectionCounts": {
+          "columnRelatedRowSelected": 36,
+          "columnRelatedRowSkipped": 158969,
+          "columnUnrelatedNoKeySkipped": 4000,
+          "columnUnrelatedReconstructionSelected": 1,
+          "target": 1
+        },
+        "sqlLoadTime": 2.074419546,
+        "threadNum": 4,
+        "totalCount": 163007
+      },
+      "execute": {
+        "executedGidCount": 37,
+        "executionTime": 0.207123497,
+        "intermediateDBName": "ult_intermediate_1794579470_88945",
+        "operationType": "EXECUTE",
+        "preReplayGidCount": 0,
+        "sqlLoadTime": 1.934832006,
+        "threadNum": 4
+      },
+      "tables": {
+        "market": {
+          "rows": 4000,
+          "mismatch_count": 0,
+          "examples": []
+        },
+        "producer_settlement": {
+          "rows": 51006,
+          "mismatch_count": 0,
+          "examples": []
+        },
+        "consumer_settlement": {
+          "rows": 100000,
+          "mismatch_count": 0,
+          "examples": []
+        },
+        "revenue": {
+          "rows": 4000,
+          "mismatch_count": 0,
+          "examples": []
+        },
+        "volume_stats": {
+          "rows": 4000,
+          "mismatch_count": 0,
+          "examples": []
+        }
+      },
+      "selected_by_procedure": {
+        "SettleProducer": 8,
+        "SettleConsumer": 27,
+        "RefreshRevenue": 1,
+        "CopyMarketVolume": 1
+      }
+    }
+  }
+}

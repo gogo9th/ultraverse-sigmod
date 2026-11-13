@@ -1,0 +1,9 @@
+Filters: [gc]
+Randomness seeded to: 1072506477
+[2026-11-13 23:02:01.871] [RowGraph] [info] gc(): removing finalized / orphaned nodes
+[2026-11-13 23:02:02.199] [RowGraph] [info] gc(): 1498 nodes removed
+[2026-11-13 23:02:02.199] [RowGraph] [info] gc(): removing finalized / orphaned nodes
+[2026-11-13 23:02:02.199] [RowGraph] [info] gc(): 1 nodes removed
+===============================================================================
+All tests passed (4 assertions in 1 test case)
+

@@ -335,6 +335,7 @@ namespace ultraverse {
         changePlan.setDBName(config.database.name);
 
         changePlan.setKeyColumnGroups(utility::parseKeyColumnGroups(config.keyColumns));
+        changePlan.setDisableRowPruning(config.stateChange.disableRowPruning);
 
         for (const auto &entry : config.columnAliases) {
             for (const auto &alias : entry.second) {

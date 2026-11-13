@@ -373,6 +373,65 @@ TEST_CASE("StateChanger prepare outputs dependent GIDs only", "[statechanger][pr
     REQUIRE(gids[0] == 2);
 }
 
+TEST_CASE("Row pruning ablation preserves column exclusion and reconstruction fallback", "[statechanger][prepare][ablation]") {
+    bool disableRowPruning = false;
+    SECTION("normal row pruning") {}
+    SECTION("row pruning disabled") { disableRowPruning = true; }
+
+    auto sharedState = std::make_shared<MockedDBHandle::SharedState>();
+    seedEmptyInfoSchemaResults(sharedState);
+    auto plan = makePlan(2);
+    plan.setDisableRowPruning(disableRowPruning);
+    plan.setReportPath(plan.stateLogPath() + "/report.json");
+    plan.rollbackGids().push_back(1);
+
+    auto key1 = StateItem::EQ("items.id", StateData(int64_t(1)));
+    auto key2 = StateItem::EQ("items.id", StateData(int64_t(2)));
+    auto target = makeTransaction(1, plan.dbName(), "/*TXN:1*/", {key1}, {key1});
+    target->queries()[0]->writeColumns() = {"items.price"};
+    auto sameRow = makeTransaction(2, plan.dbName(), "/*TXN:2*/", {key1}, {key1});
+    sameRow->queries()[0]->readColumns() = {"items.price"};
+    sameRow->queries()[0]->writeColumns() = {"items.amount"};
+    auto otherRow = makeTransaction(3, plan.dbName(), "/*TXN:3*/", {key2}, {key2});
+    otherRow->queries()[0]->readColumns() = {"items.price"};
+    otherRow->queries()[0]->writeColumns() = {"items.amount"};
+    // No key: disjoint columns in the same table are excluded by column analysis.
+    auto unrelated = makeTransaction(4, plan.dbName(), "/*TXN:4*/", {}, {});
+    unrelated->queries()[0]->readColumns() = {"items.volume"};
+    unrelated->queries()[0]->writeColumns() = {"items.volume_copy"};
+    // Same key: preserve independent columns when replacing an entire row.
+    auto reconstruction = makeTransaction(5, plan.dbName(), "/*TXN:5*/", {key1}, {key1});
+    reconstruction->queries()[0]->readColumns() = {"items.volume"};
+    reconstruction->queries()[0]->writeColumns() = {"items.volume_copy"};
+
+    StateCluster cluster(plan.keyColumns());
+    ultraverse::state::v2::StateChangeContext context;
+    StateRelationshipResolver resolver(plan, context);
+    CachedRelationshipResolver cachedResolver(resolver, 1000);
+    auto logReader = std::make_unique<MockedStateLogReader>();
+    for (auto txn : {target, sameRow, otherRow, unrelated, reconstruction}) {
+        cluster.insert(txn, cachedResolver);
+        logReader->addTransaction(txn, txn->gid());
+    }
+    cluster.merge();
+    auto clusterStore = std::make_unique<MockedStateClusterStore>();
+    clusterStore->save(cluster);
+    MockedDBHandlePool pool(2, sharedState);
+    StateChangerIO io;
+    io.stateLogReader = std::move(logReader);
+    io.clusterStore = std::move(clusterStore);
+    io.backupLoader = std::make_unique<NoopBackupLoader>();
+    io.closeStandardFds = false;
+    StateChanger changer(pool, plan, std::move(io));
+    changer.prepare();
+    REQUIRE(loadReplayPlanGids(plan) == (disableRowPruning ? std::vector<uint64_t>{2, 3, 5} : std::vector<uint64_t>{2, 5}));
+    auto counts = readJsonReport(plan.reportPath())["selectionCounts"];
+    REQUIRE(counts["target"] == 1);
+    REQUIRE(counts["columnUnrelatedNoKeySkipped"] == 1);
+    REQUIRE(counts["columnUnrelatedReconstructionSelected"] == 1);
+    REQUIRE(counts["columnRelatedRowSkipped"] == (disableRowPruning ? 0 : 1));
+}
+
 TEST_CASE("StateChanger prepare handles multiple rollback targets and partial-key filtering", "[statechanger][prepare]") {
     auto sharedState = std::make_shared<MockedDBHandle::SharedState>();
     seedEmptyInfoSchemaResults(sharedState);

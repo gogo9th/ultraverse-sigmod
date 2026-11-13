@@ -300,6 +300,9 @@ namespace ultraverse::state::v2 {
         const std::function<bool(gid_t, size_t)> &isRollbackTarget,
         const std::function<std::optional<std::string>(gid_t)> &userQueryPath,
         const std::function<bool(gid_t)> &shouldRevalidateTarget) {
+        // Keep counters alive until TaskExecutor has joined on every exit path.
+        std::atomic_size_t columnRelatedRowSelected{0};
+        std::atomic_size_t columnRelatedRowSkipped{0};
         TaskExecutor taskExecutor(_plan.threadNum());
         std::vector<std::future<gid_t>> replayTasks;
         replayTasks.reserve(1024);
@@ -356,6 +359,7 @@ namespace ultraverse::state::v2 {
             candidateIndex++;
 
             if (rollbackTarget || userQueryOpt.has_value()) {
+                result.selectionCounts["target"]++;
                 if (rollbackTarget) {
                     rowCluster.addRollbackTarget(transaction, cachedResolver, shouldRevalidateTarget(gid));
                     columnTaint.insert(txnColumns.write.begin(), txnColumns.write.end());
@@ -413,10 +417,12 @@ namespace ultraverse::state::v2 {
             }
 
             if (!isColumnDependent && !hasKeyColumns) {
+                result.selectionCounts["columnUnrelatedNoKeySkipped"]++;
                 continue;
             }
 
-            if (!hasKeyColumns) {
+            if (!hasKeyColumns || (isColumnDependent && _plan.disableRowPruning())) {
+                result.selectionCounts[!hasKeyColumns ? "columnRelatedNoKeySelected" : "rowPruningDisabledSelected"]++;
                 std::promise<gid_t> immediate;
                 auto future = immediate.get_future();
                 immediate.set_value(gid);
@@ -429,8 +435,10 @@ namespace ultraverse::state::v2 {
 
             if (!isColumnDependent) {
                 if (!rowCluster.shouldReplay(gid)) {
+                    result.selectionCounts["columnUnrelatedRowSkipped"]++;
                     continue;
                 }
+                result.selectionCounts["columnUnrelatedReconstructionSelected"]++;
 
                 columnTaint.insert(txnColumns.write.begin(), txnColumns.write.end());
 
@@ -444,10 +452,12 @@ namespace ultraverse::state::v2 {
                 continue;
             }
 
-            auto promise = taskExecutor.post<gid_t>([gid, &rowCluster]() {
+            auto promise = taskExecutor.post<gid_t>([gid, &rowCluster, &columnRelatedRowSelected, &columnRelatedRowSkipped]() {
                 if (rowCluster.shouldReplay(gid)) {
+                    columnRelatedRowSelected++;
                     return gid;
                 }
+                columnRelatedRowSkipped++;
                 return UINT64_MAX;
             });
             replayTasks.emplace_back(promise->get_future());
@@ -461,6 +471,9 @@ namespace ultraverse::state::v2 {
         }
 
         taskExecutor.shutdown();
+
+        result.selectionCounts["columnRelatedRowSelected"] = columnRelatedRowSelected.load();
+        result.selectionCounts["columnRelatedRowSkipped"] = columnRelatedRowSkipped.load();
 
         std::sort(result.replayGids.begin(), result.replayGids.end());
         result.replayGids.erase(std::unique(result.replayGids.begin(), result.replayGids.end()),
@@ -562,6 +575,7 @@ namespace ultraverse::state::v2 {
 
         report.bench_setRollbackGids(std::set<gid_t>(selector.selected.begin(), selector.selected.end()));
         report.setReplayGidCount(analysis.replayGids.size());
+        report.setSelectionCounts(analysis.selectionCounts);
         report.setTotalCount(analysis.totalCount);
         report.setExecutionTime(_phase2Time);
 
@@ -664,6 +678,7 @@ namespace ultraverse::state::v2 {
                                       replayPlan.rollbackGids.end());
 
         report.setReplayGidCount(analysis.replayGids.size());
+        report.setSelectionCounts(analysis.selectionCounts);
         report.setTotalCount(analysis.totalCount);
         report.setExecutionTime(_phase2Time);
 

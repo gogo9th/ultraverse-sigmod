@@ -182,6 +182,7 @@ namespace ultraverse::state::v2 {
     }
     
     void StateChanger::fullReplay() {
+        size_t executedTransactions = 0;
         _mode = OperationMode::FULL_REPLAY;
         StateChangeReport report(StateChangeReport::EXECUTE, _plan);
         
@@ -258,6 +259,7 @@ namespace ultraverse::state::v2 {
             }
             
             handle.executeQuery("COMMIT");
+            executedTransactions++;
         }
         
         
@@ -277,10 +279,11 @@ namespace ultraverse::state::v2 {
        
         _logger->info(queryBuilder.str());
         
-        _logger->info("total {} queries replayed", (int) _replayedQueries);
+        _logger->info("total {} transactions replayed", executedTransactions);
         _logger->info("main phase {}s", _phase2Time);
         
         report.setExecutionTime(_phase2Time);
+        report.setExecutedCounts(executedTransactions);
         
         if (!_plan.reportPath().empty()) {
             report.writeToJSON(_plan.reportPath());

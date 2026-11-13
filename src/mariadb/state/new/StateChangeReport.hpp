@@ -29,6 +29,8 @@ namespace ultraverse::state::v2 {
         
         void setReplayGidCount(size_t replayGidCount);
         void setTotalCount(size_t totalCount);
+        void setSelectionCounts(const std::map<std::string, size_t> &counts);
+        void setExecutedCounts(size_t replay, size_t preReplay = 0);
         
         void setReplaceQuery(const std::string &replaceQuery);
         
@@ -51,12 +53,15 @@ namespace ultraverse::state::v2 {
         std::vector<gid_t> _rollbackGids;
         std::string _replaceQuery;
         
-        size_t _replayGidCount;
-        size_t _totalCount;
+        size_t _replayGidCount = 0;
+        size_t _totalCount = 0;
+        std::map<std::string, size_t> _selectionCounts;
+        size_t _executedGidCount = 0;
+        size_t _preReplayGidCount = 0;
         
         /* PREPARE_AUTO */
-        size_t _totalQueryCount;
-        size_t _replayQueryCount;
+        size_t _totalQueryCount = 0;
+        size_t _replayQueryCount = 0;
         
         /* PREPARE / EXECUTE */
         

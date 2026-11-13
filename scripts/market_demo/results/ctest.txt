@@ -1,0 +1,37 @@
+Test project /home/skyer/ultraverse-sigmod/build
+      Start 16: statechanger-test
+      Start  2: rowgraph-test
+ 1/16 Test  #2: rowgraph-test ..........................   Passed    1.22 sec
+      Start  9: sqlparser-test
+ 2/16 Test  #9: sqlparser-test .........................   Passed    0.06 sec
+      Start 14: queryeventbase-rwset-test
+ 3/16 Test #14: queryeventbase-rwset-test ..............   Passed    0.06 sec
+      Start 15: procmatcher-trace-test
+ 4/16 Test #15: procmatcher-trace-test .................   Passed    0.06 sec
+      Start  4: statehash-test
+ 5/16 Test  #4: statehash-test .........................   Passed    0.06 sec
+      Start 12: rowcluster-test
+ 6/16 Test #12: rowcluster-test ........................   Passed    0.02 sec
+      Start 13: taintanalyzer-test
+ 7/16 Test #13: taintanalyzer-test .....................   Passed    0.02 sec
+      Start  3: relationship-resolver-test
+ 8/16 Test  #3: relationship-resolver-test .............   Passed    0.02 sec
+      Start  1: statecluster-test
+ 9/16 Test  #1: statecluster-test ......................   Passed    0.02 sec
+      Start 10: tabledependencygraph-test
+10/16 Test #10: tabledependencygraph-test ..............   Passed    0.02 sec
+      Start  7: stateitem-test
+11/16 Test  #7: stateitem-test .........................   Passed    0.02 sec
+      Start  6: keycolumnparser-test
+12/16 Test  #6: keycolumnparser-test ...................   Passed    0.02 sec
+      Start  8: query-transaction-serialization-test
+13/16 Test  #8: query-transaction-serialization-test ...   Passed    0.02 sec
+      Start  5: ultraverseconfig-test
+14/16 Test  #5: ultraverseconfig-test ..................   Passed    0.02 sec
+      Start 11: naminghistory-test
+15/16 Test #11: naminghistory-test .....................   Passed    0.02 sec
+16/16 Test #16: statechanger-test ......................   Passed   60.71 sec
+
+100% tests passed, 0 tests failed out of 16
+
+Total Test time (real) =  60.72 sec

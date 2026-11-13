@@ -11,6 +11,7 @@
 #include <ultparser_query.pb.h>
 
 #include "ProcMatcher.hpp"
+#include "base/DBEvent.hpp"
 
 #include "mariadb/state/WhereClauseBuilder.hpp"
 
@@ -20,6 +21,22 @@
 namespace ultraverse::state::v2 {
 
     namespace {
+        // Procedure SELECTs do not appear in a ROW binlog. Analyze their parsed
+        // AST with the same column visitor as ordinary SQL, including SELECT
+        // expressions, aggregates, subqueries and UPDATE right-hand reads.
+        class ProcedureColumnEvent final : public base::QueryEventBase {
+        public:
+            explicit ProcedureColumnEvent(const ultparser::DMLQuery &dml) {
+                processDML(dml);
+            }
+            uint64_t timestamp() override { return 0; }
+            const int64_t error() override { return 0; }
+            const std::string &statement() override { return _empty; }
+            const std::string &database() override { return _empty; }
+        private:
+            std::string _empty;
+        };
+
         struct ParsedParam {
             std::string name;
             ProcMatcher::ParamDirection direction = ProcMatcher::ParamDirection::UNKNOWN;
@@ -440,20 +457,12 @@ namespace ultraverse::state::v2 {
             _readSet.insert(readSet.begin(), readSet.end());
         };
         
-        const auto insertWriteSet = [this](std::unordered_set<std::string> writeSet) {
-            _writeSet.insert(writeSet.begin(), writeSet.end());
-        };
-        
         if (statement.type() == ultparser::Query::DML) {
-            const auto &dml = statement.dml();
-            
-            for (const auto &expr: dml.update_or_write()) {
-                insertWriteSet(extractTableColumns(dml.table().real().identifier(), expr));
-            }
-            
-            if (dml.has_where()) {
-                insertReadSet(extractTableColumns(dml.table().real().identifier(), dml.where()));
-            }
+            ProcedureColumnEvent event(statement.dml());
+            std::set<std::string> read, write;
+            event.columnRWSet(read, write);
+            _readSet.insert(read.begin(), read.end());
+            _writeSet.insert(write.begin(), write.end());
         }
         
         if (statement.type() == ultparser::Query::IF) {

@@ -74,6 +74,7 @@ namespace ultraverse::state::v2 {
             size_t totalCount = 0;
             size_t totalQueryCount = 0;
             size_t replayQueryCount = 0;
+            std::map<std::string, size_t> selectionCounts;
         };
 
         ReplayAnalysisResult analyzeReplayPlan(

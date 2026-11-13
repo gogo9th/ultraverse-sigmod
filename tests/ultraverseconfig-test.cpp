@@ -71,6 +71,19 @@ std::string makeMinimalConfig() {
 
 } // namespace
 
+TEST_CASE("Row pruning ablation is opt-in and boolean", "[config]") {
+    auto normal = UltraverseConfig::loadFromString(makeMinimalConfig());
+    REQUIRE(normal.has_value());
+    REQUIRE_FALSE(normal->stateChange.disableRowPruning);
+    auto json = makeMinimalConfig();
+    json.insert(json.rfind('}'), ",\"stateChange\":{\"disableRowPruning\":true}");
+    auto ablation = UltraverseConfig::loadFromString(json);
+    REQUIRE(ablation.has_value());
+    REQUIRE(ablation->stateChange.disableRowPruning);
+    json.replace(json.find(":true"), 5, ":\"yes\"");
+    REQUIRE_FALSE(UltraverseConfig::loadFromString(json).has_value());
+}
+
 TEST_CASE("UltraverseConfig parses full JSON", "[config]") {
     ScopedEnvReset envReset;
     REQUIRE(envReset.ok());

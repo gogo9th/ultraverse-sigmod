@@ -286,6 +286,41 @@ BEGIN
 END
 )SQL";
 
+TEST_CASE("Procedure column dependencies include SELECT INTO and aggregate inputs", "[procmatcher][columns]") {
+    ProcMatcher matcher(R"SQL(
+CREATE PROCEDURE settle(IN p_id INT)
+BEGIN
+    DECLARE v_price DECIMAL(20,6);
+    DECLARE v_total DECIMAL(20,6);
+    SELECT price INTO v_price FROM market WHERE id = p_id;
+    UPDATE settlement SET amount = quantity * v_price WHERE id = p_id;
+    SELECT COALESCE(SUM(amount), 0) INTO v_total FROM settlement WHERE id = p_id;
+    UPDATE revenue SET total = v_total WHERE id = p_id;
+END
+)SQL");
+    REQUIRE(matcher.readSet().contains("market.price"));
+    REQUIRE(matcher.readSet().contains("market.id"));
+    REQUIRE(matcher.readSet().contains("settlement.quantity"));
+    REQUIRE(matcher.readSet().contains("settlement.amount"));
+    REQUIRE(matcher.writeSet().contains("settlement.amount"));
+    REQUIRE(matcher.writeSet().contains("revenue.total"));
+    REQUIRE_FALSE(matcher.writeSet().contains("market.price"));
+    REQUIRE_FALSE(matcher.writeSet().contains("settlement.quantity"));
+}
+
+TEST_CASE("Procedure UPDATE source columns are reads, not writes", "[procmatcher][columns]") {
+    ProcMatcher matcher(R"SQL(
+CREATE PROCEDURE copy_volume(IN p_id INT)
+BEGIN
+    UPDATE market SET volume_copy = volume WHERE id = p_id;
+END
+)SQL");
+    REQUIRE(matcher.readSet().contains("market.volume"));
+    REQUIRE(matcher.writeSet().contains("market.volume_copy"));
+    REQUIRE_FALSE(matcher.writeSet().contains("market.volume"));
+    REQUIRE_FALSE(matcher.writeSet().contains("market.id"));
+}
+
 TEST_CASE("ProcMatcher trace - basic variable tracking", "[procmatcher][trace]") {
     ProcMatcher matcher(BASIC_PROC);
 

@@ -42,6 +42,8 @@ namespace ultraverse::config {
         std::string backupFile;
         bool keepIntermediateDatabase = false;
         std::string rangeComparisonMethod = "eqonly";  // "intersect" | "eqonly"
+        // Ablation: keep reconstruction fallback, disable pruning of column-related rows.
+        bool disableRowPruning = false;
     };
 
     struct UltraverseConfig {

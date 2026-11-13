@@ -50,6 +50,15 @@ namespace ultraverse::state::v2 {
     void StateChangeReport::setTotalCount(size_t totalCount) {
         _totalCount = totalCount;
     }
+
+    void StateChangeReport::setSelectionCounts(const std::map<std::string, size_t> &counts) {
+        _selectionCounts = counts;
+    }
+
+    void StateChangeReport::setExecutedCounts(size_t replay, size_t preReplay) {
+        _executedGidCount = replay;
+        _preReplayGidCount = preReplay;
+    }
     
     void StateChangeReport::setReplaceQuery(const std::string &replaceQuery) {
         _replaceQuery = replaceQuery;
@@ -81,6 +90,13 @@ namespace ultraverse::state::v2 {
         
         document.emplace("operationType", operationTypeToString(_operationType));
         document.emplace("intermediateDBName", _intermediateDBName);
+        if (_operationType == PREPARE || _operationType == PREPARE_AUTO) {
+            document.emplace("selectionCounts", _selectionCounts);
+        }
+        if (_operationType == EXECUTE) {
+            document.emplace("executedGidCount", _executedGidCount);
+            document.emplace("preReplayGidCount", _preReplayGidCount);
+        }
         
         if (_operationType == PREPARE) {
             json rollbackGids;

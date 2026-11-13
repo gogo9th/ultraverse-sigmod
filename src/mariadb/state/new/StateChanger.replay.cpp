@@ -70,6 +70,7 @@ namespace ultraverse::state::v2 {
             handle.executeQuery(fmt::format("USE {}", _intermediateDBName));
         }
 
+        size_t preReplayCount = 0;
         auto runPreReplay = [&](gid_t startGid, gid_t endGid) {
             if (startGid > endGid) {
                 return;
@@ -168,6 +169,7 @@ namespace ultraverse::state::v2 {
             }
 
             _logger->info("replay(): pre-replay finished ({} transactions)", (uint64_t) preReplayedTxns.load());
+            preReplayCount += preReplayedTxns.load();
         };
 
         if (_plan.hasReplayFromGid()) {
@@ -314,6 +316,7 @@ namespace ultraverse::state::v2 {
         
         _logger->info("replay(): main phase {}s", _phase2Time);
         report.setExecutionTime(_phase2Time);
+        report.setExecutedCounts(_replayedTxns.load(), preReplayCount);
         
         if (gcThread.joinable()) {
             gcThread.join();

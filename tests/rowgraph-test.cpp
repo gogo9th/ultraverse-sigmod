@@ -394,6 +394,40 @@ TEST_CASE("RowGraph GC clears nodeMap entries for finalized nodes") {
     REQUIRE(graph.debugTotalNodeMapSize() == 0);
 }
 
+TEST_CASE("RowGraph GC handles dense dependencies and retains live ordering", "[rowgraph][gc]") {
+    NoopRelationshipResolver resolver;
+    RowGraph graph({"users.id"}, resolver);
+    constexpr int count = 1500;
+    std::vector<RowGraphId> ids;
+    for (int i = 0; i < count; ++i) {
+        ids.push_back(graph.addNode(makeTxn(i + 1, "test", {}, {})));
+    }
+    REQUIRE(waitUntilAllReady(graph, ids, std::chrono::milliseconds(5000)));
+    // Dense wildcard-like dependency fanout exposed superlinear GC in the
+    // native market workload. Duplicate dependencies must be harmless too.
+    for (int i = 0; i < count; ++i) {
+        for (int j = i + 1; j < count; ++j) {
+            graph.addEdge(ids[i], ids[j]);
+            graph.addEdge(ids[i], ids[j]);
+        }
+    }
+    for (int i = 0; i < count - 2; ++i) {
+        auto node = graph.nodeFor(ids[i]);
+        node->finalized = true;
+        std::atomic_store(&node->transaction, std::shared_ptr<Transaction>{});
+    }
+    const auto start = std::chrono::steady_clock::now();
+    graph.gc();
+    REQUIRE(std::chrono::steady_clock::now() - start < std::chrono::seconds(10));
+    auto entries = entrypointGids(graph);
+    REQUIRE(entries == std::unordered_set<uint64_t>{count - 1});
+    auto penultimate = graph.nodeFor(ids[count - 2]);
+    penultimate->finalized = true;
+    std::atomic_store(&penultimate->transaction, std::shared_ptr<Transaction>{});
+    graph.gc();
+    REQUIRE(entrypointGids(graph) == std::unordered_set<uint64_t>{count});
+}
+
 TEST_CASE("RowGraph entrypoints scale with thousands of nodes") {
     NoopRelationshipResolver resolver;
     RowGraph graph({"users.id"}, resolver);

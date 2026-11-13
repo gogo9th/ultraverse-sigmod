@@ -370,6 +370,11 @@ namespace ultraverse::config {
                 logger->error("field must be an object: stateChange");
                 return std::nullopt;
             }
+            if (!readBoolField(stateChangeObj, "disableRowPruning",
+                               config.stateChange.disableRowPruning,
+                               "stateChange.disableRowPruning", false)) {
+                return std::nullopt;
+            }
 
             if (!readIntField(stateChangeObj, "threadCount", config.stateChange.threadCount,
                               "stateChange.threadCount", false)) {

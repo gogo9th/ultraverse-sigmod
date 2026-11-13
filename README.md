@@ -19,7 +19,10 @@ $ sudo apt install build-essential cmake pkg-config bison flex \
     libmysqlclient-dev libtbb-dev libtirpc-dev \
     golang-go libncurses-dev
 $ go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.28
+$ sudo apt-get install --only-upgrade binutils binutils-x86-64-linux-gnu
 ```
+
+`@v1.28` selects the **protoc-gen-go code generator** version, not the Go compiler version. The verified build uses `protoc-gen-go v1.28.1` together with the **Go 1.25.6 toolchain** to compile `parserlib`. The pinned TiDB dependency aborts when `parserlib` is compiled with Go 1.26. CMake automatically selects Go 1.25.6 for dependency downloads and parser compilation, so no manual `export GOTOOLCHAIN` is needed. Go downloads the toolchain on first use if necessary; the existing `protoc-gen-go` installation can remain in place.
 
 **Esperanza benchmark scripts:**
 
@@ -687,6 +690,23 @@ After modifying, rebuild:
 $ cmake --build build --target db_state_change
 ```
 
+
+## Native marketDataGen Demo
+
+The [market settlement demo](scripts/market_demo/README.md) converts the supplied
+DuckDB observations into MySQL CALL transactions and runs the locally built
+Ultraverse tools against an isolated MySQL instance. It compares full replay,
+row-pruning-disabled replay, and combined column/row analysis, checking every
+business-table row and column against the corrected full-replay database.
+
+```bash
+uv run scripts/market_demo/run.py --steps 2 --output /tmp/market-demo-small
+uv run scripts/market_demo/run.py --steps 0 --output /tmp/market-demo-full
+```
+
+This demonstrates price correction and settlement with fixed observed quantities;
+it does not replay the complete Python market simulation. See the demo README for
+prerequisites, measurement definitions, and the same-row reconstruction limitation.
 
 ## MySQL Useful Commands
 

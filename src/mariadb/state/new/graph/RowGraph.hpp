@@ -48,7 +48,9 @@ namespace ultraverse::state::v2 {
     };
     
     using RowGraphInternal =
-        boost::adjacency_list<boost::listS, boost::listS, boost::bidirectionalS, std::shared_ptr<RowGraphNode>>;
+        // A dependency is unique per (source, target). Ordered adjacency avoids
+        // repeated linear incidence-list scans during GC on high-degree graphs.
+        boost::adjacency_list<boost::setS, boost::listS, boost::bidirectionalS, std::shared_ptr<RowGraphNode>>;
     
     using RowGraphId =
         boost::graph_traits<RowGraphInternal>::vertex_descriptor;

@@ -1,0 +1,22 @@
+{
+  "git_head": "de3315efca91401e7915d5e435de4559c02148b7",
+  "note": "Dirty working tree, including documented core fixes. Full sequential oracle was measured before the RowGraph GC fix (fullReplay does not use RowGraph); selective replay was resumed with the fixed graph against the same frozen input/statelog and preserved oracle. Final CLI help text was clarified after measurements. Failed/debug attempts are excluded from successful-operation times and retained in the run directory.",
+  "runs": {
+    "small": "/tmp/uv-market-small-final",
+    "prefix": "/tmp/uv-market-prefix-final",
+    "full": "/tmp/uv-market-full-01"
+  },
+  "artifact_snapshot_sha256": {
+    "build/src/statelogd": "620a35989aead2ccd945cb8f7f4d0ad6e58deafd82672ec0b168e234b396384b",
+    "build/src/db_state_change": "54ed01463c6e0b9fbff04cb475c7653ef445702f6b6941fd1e10a168feb094cf",
+    "build/src/libultparser.so": "575a01c6f70f422e9060423aeba83553921eea276a3eb2efb463137f6acb68af",
+    "scripts/market_demo/run.py": "d5544284e121a20cb1c32fa70bcd38f89bb8c8ab1a72668cc108846bb3a2f743",
+    "scripts/market_demo/schema.sql": "72b2842d73719e849764d9e688d9177eaafbec16e85bbb5e14687ae8f37b98aa",
+    "scripts/market_demo/procedures.sql": "1d3b7d6dad470df148aef20fcfaccf454b7d4bbaa5bf7efbc154aaa9e4ca3496",
+    "build/src/libultraverse.so": "e958bbf22397afebd4da6e25db202f7ca12da4e3b42267b7840d5a5e5b8a2660"
+  },
+  "full_oracle_before_gc_fix": true,
+  "date": "2026-11-13",
+  "native_server": "8.4.13-0ubuntu0.26.04.2",
+  "input_sha256_verified_after_run": "f0af22894a9466a8287622dc29cbf7668308abbbec32c24edb9145cccc7b0830"
+}
