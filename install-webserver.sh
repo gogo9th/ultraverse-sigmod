@@ -275,7 +275,11 @@ if [[ "${SKIP_DATASET}" -eq 0 ]]; then
     else
         log "Step 7/7: Fetching e-Stat rice prices and generating dataset (households=${HOUSEHOLDS})..."
         mkdir -p "${DATA_DIR}"
-        "${VENV_DIR}/bin/python" "${RETAIL_DIR}/fetch_data.py" --data-dir "${DATA_DIR}"
+        if [[ ! -f "${DATA_DIR}/cities_estat.csv" || ! -f "${DATA_DIR}/rice_price_estat.csv" ]]; then
+            "${VENV_DIR}/bin/python" "${RETAIL_DIR}/fetch_data.py" --data-dir "${DATA_DIR}"
+        else
+            log "Existing e-Stat CSVs found in ${DATA_DIR}; reusing."
+        fi
         "${VENV_DIR}/bin/python" "${RETAIL_DIR}/prepare_dataset.py" \
             --data-dir "${DATA_DIR}" \
             --households "${HOUSEHOLDS}"

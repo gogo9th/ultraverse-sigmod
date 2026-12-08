@@ -9,6 +9,7 @@ import argparse
 from collections import defaultdict
 import csv
 from datetime import date, timedelta
+import gc
 import json
 from pathlib import Path
 import random
@@ -114,12 +115,14 @@ def build_dataset(data_dir: Path, max_households: int = 120, seed: int = 2024100
     rice_df = pd.read_csv(rice_csv, dtype={"city_code": str, "item_code": str})
 
     print("[dataset] loading dunnhumby completejourney-py tables...", flush=True)
-    cj = get_data()
-    tx_df = cj["transactions"].copy()
-    prod_df = cj["products"].copy()
-    demo_df = cj["demographics"].copy()
-    coupons_df = cj["coupons"].copy()
-    redemp_df = cj["coupon_redemptions"].copy()
+    # Load only the 5 tables we actually use (skips the multi-GB `promotions` table)
+    cj = get_data(["transactions", "products", "demographics", "coupons", "coupon_redemptions"])
+    tx_df = cj.pop("transactions")
+    prod_df = cj.pop("products")
+    demo_df = cj.pop("demographics")
+    coupons_df = cj.pop("coupons")
+    redemp_df = cj.pop("coupon_redemptions")
+    del cj
 
     # Normalize IDs to ints
     for col in ("household_id", "store_id", "basket_id", "product_id"):
@@ -325,6 +328,8 @@ def build_dataset(data_dir: Path, max_households: int = 120, seed: int = 2024100
     lines_by_basket: dict[int, list[tuple[int, int]]] = defaultdict(list)
     for r in basket_agg.sort_values(["basket_id", "product_id"]).itertuples(index=False):
         lines_by_basket[int(r.basket_id)].append((int(r.product_id), int(r.quantity)))
+    del tx_df, basket_agg
+    gc.collect()
 
     # Section 3.3: deterministic Japanese 5kg rice line assignment per household
     # Annual 50 kg / person -> daily rate = household_size * 50 / 365 kg/day.
@@ -488,27 +493,29 @@ def build_dataset(data_dir: Path, max_households: int = 120, seed: int = 2024100
         for line_no, (pid, qty) in enumerate(lines_by_basket[b_id], 1):
             basket_input_rows.append((b_id, line_no, hh_id, s_id, s_date, ym, pid, qty))
 
-    # Write DuckDB dataset via DataFrame registration (fast bulk load)
+    # Write DuckDB dataset one table at a time to keep peak RAM low on modest VMs
     db_path = data_dir / "retail_dataset.duckdb"
     if db_path.exists():
         db_path.unlink()
     con = duckdb.connect(str(db_path))
 
-    df_products = pd.DataFrame(products_rows, columns=["product_id", "manufacturer_id", "department", "product_category", "is_food"])
-    df_bg_price = pd.DataFrame(bg_price_rows, columns=["product_id", "ym", "unit_price", "tax_rate"])
-    df_rice_sched = pd.DataFrame(rice_price_schedule, columns=["store_id", "product_id", "valid_from", "valid_to", "unit_price", "tax_rate"])
-    df_coupons = pd.DataFrame(coupons_rows, columns=["coupon_upc", "product_id", "campaign_id", "manufacturer_id", "disc_amount"])
-    df_baskets = pd.DataFrame(baskets_table_rows, columns=["basket_id", "household_id", "store_id", "sale_date", "ym", "rice_product_id", "rice_quantity"])
-    df_basket_input = pd.DataFrame(basket_input_rows, columns=["basket_id", "line_no", "household_id", "store_id", "sale_date", "ym", "product_id", "quantity"])
-    df_coupon_pres = pd.DataFrame(coupon_presented_rows, columns=["basket_id", "coupon_upc", "household_id", "is_tier"])
+    def write_table(name: str, rows_list: list[object], cols: list[str]) -> int:
+        n = len(rows_list)
+        df = pd.DataFrame(rows_list, columns=cols)
+        con.execute(f"CREATE TABLE {name} AS SELECT * FROM df")
+        del df
+        rows_list.clear()
+        return n
 
-    con.execute("CREATE TABLE products AS SELECT * FROM df_products")
-    con.execute("CREATE TABLE bg_price AS SELECT * FROM df_bg_price")
-    con.execute("CREATE TABLE rice_price_schedule AS SELECT * FROM df_rice_sched")
-    con.execute("CREATE TABLE coupons AS SELECT * FROM df_coupons")
-    con.execute("CREATE TABLE baskets AS SELECT * FROM df_baskets")
-    con.execute("CREATE TABLE basket_input AS SELECT * FROM df_basket_input")
-    con.execute("CREATE TABLE coupon_presented AS SELECT * FROM df_coupon_pres")
+    n_products = write_table("products", products_rows, ["product_id", "manufacturer_id", "department", "product_category", "is_food"])
+    n_bg_price = write_table("bg_price", bg_price_rows, ["product_id", "ym", "unit_price", "tax_rate"])
+    n_rice_sched = write_table("rice_price_schedule", rice_price_schedule, ["store_id", "product_id", "valid_from", "valid_to", "unit_price", "tax_rate"])
+    n_coupons = write_table("coupons", coupons_rows, ["coupon_upc", "product_id", "campaign_id", "manufacturer_id", "disc_amount"])
+    n_baskets = write_table("baskets", baskets_table_rows, ["basket_id", "household_id", "store_id", "sale_date", "ym", "rice_product_id", "rice_quantity"])
+    gc.collect()
+    n_basket_input = write_table("basket_input", basket_input_rows, ["basket_id", "line_no", "household_id", "store_id", "sale_date", "ym", "product_id", "quantity"])
+    gc.collect()
+    n_coupon_pres = write_table("coupon_presented", coupon_presented_rows, ["basket_id", "coupon_upc", "household_id", "is_tier"])
     con.close()
 
     # Pick a medium-scale S2 target manufacturer coupon in 2024-10..2025-03
@@ -541,14 +548,14 @@ def build_dataset(data_dir: Path, max_households: int = 120, seed: int = 2024100
         "max_households": max_households,
         "households": len(baskets_by_hh),
         "stores": len(used_stores),
-        "baskets": len(baskets_table_rows),
-        "non_rice_lines": len(basket_input_rows),
+        "baskets": n_baskets,
+        "non_rice_lines": n_basket_input,
         "rice_lines": len(rice_for_basket),
-        "products": len(products_rows),
-        "bg_prices": len(bg_price_rows),
-        "rice_price_schedule_rows": len(rice_price_schedule),
-        "coupons": len(coupons_rows),
-        "coupon_presented_rows": len(coupon_presented_rows),
+        "products": n_products,
+        "bg_prices": n_bg_price,
+        "rice_price_schedule_rows": n_rice_sched,
+        "coupons": n_coupons,
+        "coupon_presented_rows": n_coupon_pres,
         "target_store_id": target_store_id,
         "target_store_city": store_city_records[0]["city_name_en"],
         "s1_oct_early_koshihikari_baskets": len(s1_oct_baskets),

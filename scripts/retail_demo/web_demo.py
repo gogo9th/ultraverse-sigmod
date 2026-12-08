@@ -207,7 +207,15 @@ class DemoBackend:
         self.mysql_dir.mkdir(parents=True, exist_ok=True)
         self.mysql_dir.chmod(0o700)
 
-        self.summary: dict[str, Any] = json.loads((self.data_dir / "dataset_summary.json").read_text(encoding="utf-8"))
+        summary_path = self.data_dir / "dataset_summary.json"
+        duckdb_path = self.data_dir / "retail_dataset.duckdb"
+        if not summary_path.is_file() or not duckdb_path.is_file():
+            raise FileNotFoundError(
+                f"Dataset not found in {self.data_dir} "
+                f"(missing dataset_summary.json or retail_dataset.duckdb). "
+                f"Run './install-webserver.sh --skip-apt --skip-build' first."
+            )
+        self.summary: dict[str, Any] = json.loads(summary_path.read_text(encoding="utf-8"))
         self.scenarios_list: list[ScenarioSpec] = build_all_scenarios(self.data_dir)
         self.scenarios_by_name: dict[str, ScenarioSpec] = {s.name: s for s in self.scenarios_list}
         self.pre_tx_count = len(self.scenarios_list[0].pre_calls)
