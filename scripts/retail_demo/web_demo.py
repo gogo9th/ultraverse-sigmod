@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ultraverse Retail Loyalty Retroactive Operation — Single-File Web Demo Server.
+"""Ultraverse: Retail Loyalty Retroactive Operation — Single-File Web Demo Server.
 
 Demonstrates S1, S2, and S3 retroactive What-if operations comparing full-replay
 and Ultraverse selective parallel replay over MySQL 8.x.
@@ -2145,7 +2145,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Ultraverse Retail Loyalty Retroactive Demo</title>
+<title>Ultraverse: Retail Loyalty Retroactive Demo</title>
 <style>
   :root {
     --bg: #f4f6fa;
@@ -2660,7 +2660,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <div class="brand">
       <div class="brand-logo">U</div>
       <div>
-        <h1 id="brandTitle">Ultraverse Retail Loyalty Retroactive Operation Demo</h1>
+        <h1 id="brandTitle">Ultraverse: Retail Loyalty Retroactive Operation Demo</h1>
         <p id="brandSubtitle">Retroactive What-if Analysis on dunnhumby The Complete Journey × Japan e-Stat Retail Rice Prices</p>
       </div>
     </div>
@@ -2669,7 +2669,6 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <button type="button" class="lang-btn active" data-lang="en" onclick="setLang('en')">EN</button>
         <button type="button" class="lang-btn" data-lang="ja" onclick="setLang('ja')">日本語</button>
       </div>
-      <span id="protoPill" class="pill">HTTP</span>
       <span id="dbStatePill" class="pill warn">DB Not Created</span>
     </div>
   </div>
@@ -2729,9 +2728,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
           <h2 id="dbCreateTitle" style="margin-bottom:4px;">Database &amp; Ultraverse Pre-Analysis Preparation</h2>
           <p id="dbCreateDesc" class="muted" style="margin:0;"></p>
         </div>
-        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-          <button id="btnResumeDb" class="btn btn-success" onclick="triggerResumeDb()" style="display:none;">Resume</button>
+        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-left:auto;">
           <button id="btnCreateDb" class="btn btn-primary" onclick="triggerCreateDb()">Create DB</button>
+          <button id="btnResumeDb" class="btn btn-success" onclick="triggerResumeDb()" style="display:none;">Resume</button>
         </div>
       </div>
 
@@ -2837,8 +2836,8 @@ let currentLang = "en"; // Default language: English ("en" | "ja")
 
 const I18N = {
   en: {
-    pageTitle: "Ultraverse Retail Loyalty Retroactive Operation Demo",
-    brandTitle: "Ultraverse Retail Loyalty Retroactive Operation Demo",
+    pageTitle: "Ultraverse: Retail Loyalty Retroactive Operation Demo",
+    brandTitle: "Ultraverse: Retail Loyalty Retroactive Operation Demo",
     brandSubtitle: "Retroactive What-if Analysis on dunnhumby The Complete Journey × Japan e-Stat Retail Rice Prices",
     navDataset: "Dataset Description",
     navDb: "DB Creation",
@@ -3349,9 +3348,6 @@ function renderDatasetTab() {
 async function loadDatasetInfo() {
   const info = await fetchJson("/api/dataset");
   datasetInfo = info;
-  const protoPill = document.getElementById("protoPill");
-  protoPill.textContent = location.protocol === "https:" ? "HTTPS" : "HTTP";
-  if (location.protocol === "https:") protoPill.classList.add("https");
 
   renderDatasetTab();
   renderTableRadios({});
@@ -4000,7 +3996,7 @@ def make_handler(backend: DemoBackend) -> type[BaseHTTPRequestHandler]:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Ultraverse Retail Loyalty Retroactive Operation Web Demo")
+    parser = argparse.ArgumentParser(description="Ultraverse: Retail Loyalty Retroactive Operation Web Demo")
     parser.add_argument("--port", type=int, required=True, help="Port number to listen on (required)")
     parser.add_argument("--ssl-cert", type=Path, default=None, help="SSL certificate PEM file (must be paired with --ssl-priv)")
     parser.add_argument("--ssl-priv", type=Path, default=None, help="SSL private key PEM file (must be paired with --ssl-cert)")
