@@ -16,6 +16,8 @@ namespace ultraverse {
     namespace ActionType {
         enum Value {
             MAKE_CLUSTER,
+            PREPARE_COMMON,
+            PREPARE_UNIQUE,
             ROLLBACK,
             AUTO_ROLLBACK,
             PREPEND,
@@ -32,6 +34,18 @@ namespace ultraverse {
     class MakeClusterAction: public Action {
     public:
         MakeClusterAction();
+        ActionType::Value type() override;
+    };
+
+    class PrepareCommonAction: public Action {
+    public:
+        PrepareCommonAction();
+        ActionType::Value type() override;
+    };
+
+    class PrepareUniqueAction: public Action {
+    public:
+        PrepareUniqueAction();
         ActionType::Value type() override;
     };
     

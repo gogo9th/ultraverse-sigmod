@@ -77,9 +77,13 @@ def patch_procedures(session: BenchmarkSession) -> tuple[str, str]:
     helper_sql = os.path.join(patch_dir, "__ultraverse__helper.sql")
     procpatcher_dir = os.path.join(REPO_ROOT, "procpatcher")
 
+    env = os.environ.copy()
+    env.setdefault("GOTOOLCHAIN", "go1.25.6")
+
     subprocess.check_call(
         ["go", "run", ".", PROCEDURES_SQL, patched_sql],
         cwd=procpatcher_dir,
+        env=env,
     )
 
     if not os.path.exists(helper_sql):

@@ -43,6 +43,7 @@ namespace ultraverse::state::v2 {
     }
     
     void StateLogReader::seek(uint64_t pos) {
+        _stream.clear();
         _stream.seekg(pos);
     
         _currentHeader = nullptr;

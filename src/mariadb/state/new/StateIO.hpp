@@ -132,7 +132,7 @@ namespace ultraverse::state::v2 {
 
     class MySQLBackupLoader final: public IBackupLoader {
     public:
-        MySQLBackupLoader(std::string host, std::string username, std::string password);
+        MySQLBackupLoader(std::string host, std::string username, std::string password, int port = 3306);
 
         void loadBackup(const std::string &dbName, const std::string &fileName) override;
 
@@ -140,6 +140,7 @@ namespace ultraverse::state::v2 {
         std::string _host;
         std::string _username;
         std::string _password;
+        int _port;
     };
 }
 

@@ -6,6 +6,7 @@
 
 namespace ultraverse::state::v2 {
     StateChangePlan::StateChangePlan():
+        _dbPort(3306),
         _startGid(0),
         _endGid(0),
         _hasGidRange(false),
@@ -25,6 +26,14 @@ namespace ultraverse::state::v2 {
     
     void StateChangePlan::setDBHost(const std::string &dbHost) {
         _dbHost = dbHost;
+    }
+
+    int StateChangePlan::dbPort() const {
+        return _dbPort;
+    }
+
+    void StateChangePlan::setDBPort(int dbPort) {
+        _dbPort = dbPort;
     }
     
     const std::string &StateChangePlan::dbUsername() const {

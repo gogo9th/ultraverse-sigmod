@@ -619,6 +619,11 @@ namespace ultraverse::state::v2 {
                     }
                     auto whereItems = buildWhereItemSet(primaryTable, tableNames, dml.where(), symbols, result.unresolvedVars);
                     result.readSet.insert(result.readSet.end(), whereItems.begin(), whereItems.end());
+                    for (const auto &item : whereItems) {
+                        if (isKeyColumn(item.name)) {
+                            result.writeSet.push_back(item);
+                        }
+                    }
                 }
                 
                 // UPDATE SET 절: key column만 writeSet에 추가

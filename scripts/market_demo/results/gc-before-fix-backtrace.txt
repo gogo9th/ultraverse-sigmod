@@ -1,9 +1,0 @@
-Thread 16 (Thread 0x7fff6bfff6c0 (LWP 86293) "db_state_change"):
-#0  0x00007ffff7dd5346 in void boost::graph_detail::erase_if_dispatch<std::__cxx11::list<boost::detail::stored_edge_iter<void*, std::_List_iterator<boost::list_edge<void*, boost::no_property> >, boost::no_property>, std::allocator<boost::detail::stored_edge_iter<void*, std::_List_iterator<boost::list_edge<void*, boost::no_property> >, boost::no_property> > >, boost::detail::target_is<void*>, boost::graph_detail::stable_tag>(std::__cxx11::list<boost::detail::stored_edge_iter<void*, std::_List_iterator<boost::list_edge<void*, boost::no_property> >, boost::no_property>, std::allocator<boost::detail::stored_edge_iter<void*, std::_List_iterator<boost::list_edge<void*, boost::no_property> >, boost::no_property> > >&, boost::detail::target_is<void*>, boost::graph_detail::sequence_tag, boost::graph_detail::stable_tag) [clone .isra.0] () from /home/skyer/ultraverse-sigmod/build/src/libultraverse.so
-#1  0x00007ffff7de01e4 in ultraverse::state::v2::RowGraph::gcInternal() () from /home/skyer/ultraverse-sigmod/build/src/libultraverse.so
-#2  0x00007ffff7de16f0 in ultraverse::state::v2::RowGraph::gc() () from /home/skyer/ultraverse-sigmod/build/src/libultraverse.so
-#3  0x0000555555590ee9 in std::thread::_State_impl<std::thread::_Invoker<std::tuple<ultraverse::state::v2::StateChanger::replay()::{lambda()#2}> > >::_M_run() ()
-#4  0x00007ffff74f5ef9 in ?? () from /usr/lib/x86_64-linux-gnu/libstdc++.so.6
-#5  0x00007ffff70a3dba in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:454
-(More stack frames follow...)
-

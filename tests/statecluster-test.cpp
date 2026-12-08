@@ -391,3 +391,162 @@ TEST_CASE("StateCluster generateReplaceQuery uses write ranges without reads") {
     REQUIRE(query.find("DELETE FROM users WHERE") != std::string::npos);
     REQUIRE(query.find("REPLACE INTO users SELECT * FROM intermediate.users WHERE") != std::string::npos);
 }
+
+TEST_CASE("StateCluster transitive propagation follows multi-hop chains and generates downstream replace queries") {
+    NoopRelationshipResolver resolver;
+
+    // Composite key on price(store_id, product_id) + household_id + basket_id
+    StateCluster cluster(
+        {"price.store_id", "price.product_id", "basket_total.household_id", "member_tier.household_id"},
+        {{"price.store_id", "price.product_id"}, {"basket_total.household_id"}, {"member_tier.household_id"}}
+    );
+
+    // GID 1: load_price(store=10, product=1001)
+    auto txnPrice = makeTxn(1, "test", {}, {makeEq("price.store_id", 10), makeEq("price.product_id", 1001)});
+    // GID 2: checkout in store 10 buying product 1001 for household 42 (writes basket_total.household_id=42)
+    auto txnCheckoutHit = makeTxn(
+        2, "test",
+        {makeEq("price.store_id", 10), makeEq("price.product_id", 1001)},
+        {makeEq("basket_total.household_id", 42)}
+    );
+    // GID 3: checkout in store 10 buying product 2002 for household 99 (same store, different product -> skip!)
+    auto txnCheckoutMiss = makeTxn(
+        3, "test",
+        {makeEq("price.store_id", 10), makeEq("price.product_id", 2002)},
+        {makeEq("basket_total.household_id", 99)}
+    );
+    // GID 4: evaluate_tier for household 42 (reads basket_total.household_id=42, writes member_tier.household_id=42)
+    auto txnTierHit = makeTxn(
+        4, "test",
+        {makeEq("basket_total.household_id", 42)},
+        {makeEq("member_tier.household_id", 42)}
+    );
+    // GID 5: evaluate_tier for household 99
+    auto txnTierMiss = makeTxn(
+        5, "test",
+        {makeEq("basket_total.household_id", 99)},
+        {makeEq("member_tier.household_id", 99)}
+    );
+
+    cluster.insert(txnPrice, resolver);
+    cluster.insert(txnCheckoutHit, resolver);
+    cluster.insert(txnCheckoutMiss, resolver);
+    cluster.insert(txnTierHit, resolver);
+    cluster.insert(txnTierMiss, resolver);
+    cluster.merge();
+
+    cluster.addRollbackTarget(txnPrice, resolver, true);
+
+    // 1-hop: only GID 2 matches directly; GID 3 (different product) and GID 4 (2nd hop) do not yet match.
+    REQUIRE(cluster.shouldReplay(2));
+    REQUIRE_FALSE(cluster.shouldReplay(3));
+    REQUIRE_FALSE(cluster.shouldReplay(4));
+    REQUIRE_FALSE(cluster.shouldReplay(5));
+
+    // Propagate GID 2 -> GID 4 now matches, GID 5 still skipped.
+    REQUIRE(cluster.addPropagatedTarget(txnCheckoutHit, resolver));
+    REQUIRE(cluster.shouldReplay(4));
+    REQUIRE_FALSE(cluster.shouldReplay(5));
+
+    // Propagate GID 4 -> replace query must include price, basket_total, and member_tier.
+    REQUIRE(cluster.addPropagatedTarget(txnTierHit, resolver));
+    auto query = joinStatements(cluster.generateReplaceQuery("targetdb", "intermediate", resolver, {}));
+    REQUIRE(query.find("DELETE FROM price WHERE") != std::string::npos);
+    REQUIRE(query.find("DELETE FROM basket_total WHERE") != std::string::npos);
+    REQUIRE(query.find("DELETE FROM member_tier WHERE") != std::string::npos);
+    REQUIRE(query.find("42") != std::string::npos);
+    REQUIRE(query.find("99") == std::string::npos);
+}
+
+TEST_CASE("StateCluster handles UPDATE-target WHERE keys, columnAliases replace projection, composite parens, and prerequisite writers") {
+    class SimpleAliasResolver : public ultraverse::state::v2::RelationshipResolver {
+    public:
+        std::string resolveColumnAlias(const std::string &exprName) const override {
+            if (exprName == "points_ledger.household_id") {
+                return "member_tier.household_id";
+            }
+            return "";
+        }
+        std::string resolveForeignKey(const std::string &) const override { return ""; }
+        std::shared_ptr<StateItem> resolveRowAlias(const StateItem &) const override { return nullptr; }
+    };
+
+    SimpleAliasResolver resolver;
+
+    StateCluster cluster(
+        {"price.store_id", "price.product_id", "coupons.coupon_upc", "member_tier.household_id"},
+        {{"price.store_id", "price.product_id"}, {"coupons.coupon_upc"}, {"member_tier.household_id"}}
+    );
+    cluster.setTransitiveMode(true);
+
+    // GID 1: load_price(store=20, product=9001)
+    auto txnPrice20 = makeTxn(1, "test", {}, {makeEq("price.store_id", 20), makeEq("price.product_id", 9001)});
+    // GID 2: load_price(store=30, product=9001)
+    auto txnPrice30 = makeTxn(2, "test", {}, {makeEq("price.store_id", 30), makeEq("price.product_id", 9001)});
+    // GID 3: redeem_coupon reading coupons.coupon_upc=10000085475 and price(20, 9001), writing points_ledger.household_id=77
+    auto txnRedeemHit = makeTxn(
+        3, "test",
+        {makeEq("coupons.coupon_upc", 10000085475LL), makeEq("price.store_id", 20), makeEq("price.product_id", 9001)},
+        {makeEq("points_ledger.household_id", 77)}
+    );
+    // GID 4: redeem_coupon reading a different coupon
+    auto txnRedeemMiss = makeTxn(
+        4, "test",
+        {makeEq("coupons.coupon_upc", 99999999999LL)},
+        {makeEq("points_ledger.household_id", 88)}
+    );
+
+    cluster.insert(txnPrice20, resolver);
+    cluster.insert(txnPrice30, resolver);
+    cluster.insert(txnRedeemHit, resolver);
+    cluster.insert(txnRedeemMiss, resolver);
+    cluster.merge();
+
+    // Prepend UPDATE coupons SET disc_amount = 50 WHERE coupon_upc = 10000085475
+    // (key column is in readSet, non-key disc_amount is in writeSet)
+    auto txnUpdateCoupon = makeTxn(
+        0, "test",
+        {makeEq("coupons.coupon_upc", 10000085475LL)},
+        {makeEq("coupons.disc_amount", 50)}
+    );
+    cluster.addPrependTarget(0, txnUpdateCoupon, resolver);
+
+    REQUIRE(cluster.shouldReplay(3));
+    REQUIRE_FALSE(cluster.shouldReplay(4));
+
+    // Propagate GID 3 -> points_ledger alias resolves to member_tier.household_id = 77
+    REQUIRE(cluster.addPropagatedTarget(txnRedeemHit, resolver));
+
+    // Prerequisite writers for GID 3: must find GID 1 (store=20, product=9001) and NOT GID 2 (store=30)
+    auto prereqs = cluster.collectPrerequisiteWriters(txnRedeemHit, 0, 3, resolver);
+    REQUIRE(prereqs == std::vector<ultraverse::state::v2::gid_t>{1});
+
+    // Replace query must project columnAliases (points_ledger) and coupons
+    std::vector<std::pair<std::string, std::string>> aliases = {
+        {"points_ledger.household_id", "member_tier.household_id"}
+    };
+    auto query = joinStatements(cluster.generateReplaceQuery("targetdb", "intermediate", resolver, {}, aliases));
+    REQUIRE(query.find("DELETE FROM coupons WHERE") != std::string::npos);
+    REQUIRE(query.find("10000085475") != std::string::npos);
+    REQUIRE(query.find("DELETE FROM points_ledger WHERE") != std::string::npos);
+    REQUIRE(query.find("points_ledger.household_id=77") != std::string::npos);
+    REQUIRE(query.find("DELETE FROM member_tier WHERE") != std::string::npos);
+
+    // Verify composite key parenthesization when multiple ranges exist on a composite group
+    StateCluster compCluster(
+        {"price.store_id", "price.product_id"},
+        {{"price.store_id", "price.product_id"}}
+    );
+    compCluster.insert(txnPrice20, resolver);
+    compCluster.insert(txnPrice30, resolver);
+    compCluster.merge();
+    compCluster.addRollbackTarget(txnPrice20, resolver, true);
+    compCluster.addPropagatedTarget(txnPrice30, resolver);
+    auto compQuery = joinStatements(compCluster.generateReplaceQuery("targetdb", "intermediate", resolver, {}));
+    // Must wrap each column predicate in parens and compact equalities into IN(...) before joining with AND
+    REQUIRE(compQuery.find(") AND (") != std::string::npos);
+    REQUIRE(compQuery.find("price.store_id IN (") != std::string::npos);
+    REQUIRE(compQuery.find("20") != std::string::npos);
+    REQUIRE(compQuery.find("30") != std::string::npos);
+    REQUIRE(compQuery.find("price.product_id=9001") != std::string::npos);
+}

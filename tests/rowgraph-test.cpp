@@ -457,3 +457,119 @@ TEST_CASE("RowGraph entrypoints scale with thousands of nodes") {
     REQUIRE(entryGids.find(1) != entryGids.end());
     REQUIRE(elapsed < std::chrono::milliseconds(2000));
 }
+
+TEST_CASE("RowGraph serializes AUTO_INCREMENT writes per table while preserving unrelated parallelism", "[rowgraph][auto_increment]") {
+    NoopRelationshipResolver resolver;
+    RowGraph graph(
+        {"items.id", "orders.order_id"},
+        resolver,
+        {},
+        {"orders.order_id", "refunds.refund_id"}
+    );
+
+    auto txn1 = makeTxn(1, "test", {}, {makeEq("items.id", 1), makeEq("orders.order_id", 1)});
+    auto txn2 = makeTxn(2, "test", {}, {makeEq("items.id", 2), makeEq("orders.order_id", 2)});
+    auto txn3 = makeTxn(3, "test", {}, {makeEq("items.id", 3)});
+
+    auto n1 = graph.addNode(txn1);
+    auto n2 = graph.addNode(txn2);
+    auto n3 = graph.addNode(txn3);
+
+    REQUIRE(waitUntilAllReady(graph, {n1, n2, n3}, std::chrono::milliseconds(5000)));
+
+    auto entryGids = entrypointGids(graph);
+    REQUIRE(entryGids.find(1) != entryGids.end());
+    REQUIRE(entryGids.find(3) != entryGids.end());
+    REQUIRE(entryGids.find(2) == entryGids.end());
+
+    auto node1 = graph.nodeFor(n1);
+    node1->finalized = true;
+    std::atomic_store(&node1->transaction, std::shared_ptr<Transaction>{});
+
+    auto node3 = graph.nodeFor(n3);
+    node3->finalized = true;
+    std::atomic_store(&node3->transaction, std::shared_ptr<Transaction>{});
+
+    graph.gc();
+
+    entryGids = entrypointGids(graph);
+    REQUIRE(entryGids == std::unordered_set<uint64_t>{2});
+
+    auto node2 = graph.nodeFor(n2);
+    node2->finalized = true;
+    std::atomic_store(&node2->transaction, std::shared_ptr<Transaction>{});
+    graph.gc();
+
+    auto txn4 = makeTxn(4, "test", {}, {makeEq("items.id", 1), makeEq("orders.order_id", 3)});
+    auto n4 = graph.addNode(txn4);
+    REQUIRE(waitUntilAllReady(graph, {n4}, std::chrono::milliseconds(5000)));
+    REQUIRE(entrypointGids(graph) == std::unordered_set<uint64_t>{4});
+
+    auto node4 = graph.nodeFor(n4);
+    node4->finalized = true;
+    std::atomic_store(&node4->transaction, std::shared_ptr<Transaction>{});
+    graph.gc();
+
+    // Non-key AUTO_INCREMENT columns (tracked via writeColumns) must also serialize per table.
+    auto txn5 = makeTxn(5, "test", {}, {makeEq("items.id", 10)});
+    txn5->queries().front()->writeColumns().insert("refunds.refund_id");
+    auto txn6 = makeTxn(6, "test", {}, {makeEq("items.id", 11)});
+    txn6->queries().front()->writeColumns().insert("refunds.refund_id");
+
+    auto n5 = graph.addNode(txn5);
+    auto n6 = graph.addNode(txn6);
+    REQUIRE(waitUntilAllReady(graph, {n5, n6}, std::chrono::milliseconds(5000)));
+
+    entryGids = entrypointGids(graph);
+    REQUIRE(entryGids == std::unordered_set<uint64_t>{5});
+}
+
+TEST_CASE("RowGraph preserves parallelism for aliased-table writes and read-only unkeyed tables", "[rowgraph][parallel]") {
+    MockedRelationshipResolver resolver;
+    resolver.addColumnAlias("basket_line.household_id", "member_tier.household_id");
+    resolver.addColumnAlias("basket_line.basket_id", "basket_total.basket_id");
+    RowGraph graph({"member_tier.household_id", "basket_total.basket_id"}, resolver);
+
+    // Two independent households reading static unkeyed `products` and writing aliased `basket_line`
+    auto txn1 = makeTxn(
+        1, "test",
+        {makeEq("products.product_id", 100)},
+        {makeEq("basket_line.household_id", 10), makeEq("basket_line.basket_id", 1001), makeEq("basket_line.unit_price", 500)}
+    );
+    auto txn2 = makeTxn(
+        2, "test",
+        {makeEq("products.product_id", 100)},
+        {makeEq("basket_line.household_id", 20), makeEq("basket_line.basket_id", 1002), makeEq("basket_line.unit_price", 500)}
+    );
+    // UPDATE on aliased `basket_line` for household 10 (key in readSet, non-key in writeSet) -> depends on txn1, independent of txn2
+    auto txn3 = makeTxn(
+        3, "test",
+        {makeEq("basket_line.basket_id", 1001), makeEq("basket_line.household_id", 10)},
+        {makeEq("basket_line.coupon_disc", 50)}
+    );
+
+    auto n1 = graph.addNode(txn1);
+    auto n2 = graph.addNode(txn2);
+    auto n3 = graph.addNode(txn3);
+
+    REQUIRE(waitUntilAllReady(graph, {n1, n2, n3}, std::chrono::milliseconds(5000)));
+
+    // txn1 and txn2 MUST BOTH be entrypoints in parallel! txn3 waits for txn1 only.
+    auto entryGids = entrypointGids(graph);
+    REQUIRE(entryGids == std::unordered_set<uint64_t>{1, 2});
+
+    // Ready queue O(1) dequeue + finalizeNode check
+    auto e1 = graph.entrypoint(0);
+    auto e2 = graph.entrypoint(1);
+    REQUIRE(e1 != nullptr);
+    REQUIRE(e2 != nullptr);
+    REQUIRE(graph.entrypoint(2) == nullptr);
+    REQUIRE_FALSE(graph.isFinalized());
+
+    graph.finalizeNode(n1);
+    auto e3 = graph.entrypoint(0);
+    REQUIRE(e3 == n3);
+    graph.finalizeNode(n2);
+    graph.finalizeNode(n3);
+    REQUIRE(graph.isFinalized());
+}

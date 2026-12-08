@@ -375,6 +375,11 @@ namespace ultraverse::config {
                                "stateChange.disableRowPruning", false)) {
                 return std::nullopt;
             }
+            if (!readBoolField(stateChangeObj, "transitiveRowSelection",
+                               config.stateChange.transitiveRowSelection,
+                               "stateChange.transitiveRowSelection", false)) {
+                return std::nullopt;
+            }
 
             if (!readIntField(stateChangeObj, "threadCount", config.stateChange.threadCount,
                               "stateChange.threadCount", false)) {

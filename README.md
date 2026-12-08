@@ -152,6 +152,86 @@ $ CC=clang CXX=clang++ cmake -S . -B build
 $ cmake -S . -B build -DULTRAVERSE_MYSQLD_SRC_PATH=/path/to/mysql-server
 ```
 
+---
+
+## Retail Loyalty Web Demo (Interactive UI)
+
+Ultraverse includes a single-file interactive web server ([`scripts/retail_demo/web_demo.py`](scripts/retail_demo/web_demo.py)) demonstrating 6-hop retroactive What-if operations (`Scenario 1`, `Scenario 2`, `Scenario 3`) on a combined **dunnhumby *The Complete Journey* × Japan e-Stat Retail Rice Price** dataset, comparing **Ultraverse selective parallel replay** against **full-replay** in real time.
+
+### 1. One-Shot Installation (`install-webserver.sh`)
+
+After freshly cloning or downloading this repository, run [`install-webserver.sh`](install-webserver.sh) once to prepare everything required by `web_demo.py`:
+
+```console
+$ git clone https://github.com/gogo9th/ultraverse-sigmod
+$ cd ultraverse-sigmod
+$ ./install-webserver.sh
+```
+
+`install-webserver.sh` automatically performs all setup steps (and is idempotent if re-run):
+1. Installs required system build & runtime packages via `apt-get` (`build-essential`, `cmake`, `protobuf-compiler`, `python3-venv`, `golang-go`, etc., installing `mysql-server`/`mysql-client` only if `mysqld`/`mysql` are missing so any already-running system MySQL service is left completely untouched).
+2. Initializes git submodules (`git submodule update --init --recursive`).
+3. Ensures **Go 1.25.6** and `protoc-gen-go@v1.28` are available.
+4. Clones `mysql-server` (`mysql-9.6.0`) and generates `libbinlogevents` headers (`my_config.h`, `mysql_version.h`).
+5. Builds the Ultraverse C++ binaries (`build/src/statelogd`, `build/src/db_state_change`) and the standalone `procpatcher/procpatcher` binary.
+6. Creates `scripts/retail_demo/.venv` and installs all Python dependencies (`completejourney-py`, `duckdb`, `pyarrow`, `pymysql`, `protobuf`, `xlrd`, `pandas`).
+7. Fetches Japan e-Stat monthly 5 kg rice retail prices (2024-04 – 2025-03, 84 cities) and generates the combined retail DuckDB dataset in `scripts/retail_demo/data_full` (all 2,467 active households).
+
+> **Zero conflict with existing MySQL:** `web_demo.py` launches its own completely isolated MySQL instance configured for Ultraverse retroactive operations (`--no-defaults`, `--mysqlx=OFF`, dedicated datadir/tmpdir/socket under `--mysql-dir`, ephemeral port on `127.0.0.1`, `binlog_format=ROW`, `FULL` image/metadata, `ha_blackhole`). It will **not** conflict with or modify a MySQL server already running on the host (e.g., on port 3306).
+
+**Useful `install-webserver.sh` options:**
+```console
+# Skip apt-get (if system packages are already installed or without sudo)
+$ ./install-webserver.sh --skip-apt
+
+# Generate a smaller 100-household dataset for quick testing
+$ ./install-webserver.sh --households 100 --data-dir scripts/retail_demo/data
+
+# Show all options
+$ ./install-webserver.sh --help
+```
+
+### 2. Running the Web Server (`web_demo.py`)
+
+`--port` is required. Omit `--ssl-cert` and `--ssl-priv` for **HTTP mode**, or provide **both** together for **HTTPS mode** (providing only one will exit with an error).
+
+**HTTP mode:**
+```console
+$ scripts/retail_demo/.venv/bin/python scripts/retail_demo/web_demo.py --port 8080
+```
+Open `http://localhost:8080` in your browser.
+
+**HTTPS mode:**
+```console
+$ scripts/retail_demo/.venv/bin/python scripts/retail_demo/web_demo.py \
+    --port 8443 \
+    --ssl-cert /path/to/cert.pem \
+    --ssl-priv /path/to/privkey.pem
+```
+Open `https://localhost:8443` in your browser.
+
+**CLI Options Reference:**
+
+| Option | Required | Default | Description |
+|--------|----------|---------|-------------|
+| `--port <PORT>` | Yes | — | Port number to listen on |
+| `--ssl-cert <PATH>` | HTTPS only | `None` | SSL certificate PEM file (must be paired with `--ssl-priv`) |
+| `--ssl-priv <PATH>` | HTTPS only | `None` | SSL private key PEM file (must be paired with `--ssl-cert`) |
+| `--host <ADDR>` | No | `0.0.0.0` | Bind address |
+| `--data-dir <PATH>` | No | `scripts/retail_demo/data_full` | Dataset directory containing `retail_dataset.duckdb` |
+| `--state-dir <PATH>` | No | `scripts/retail_demo/web_state` | Persistent Ultraverse state directory (reused across restarts) |
+| `--mysql-dir <PATH>` | No | `/tmp/ultraverse_retail_web_mysql` | Isolated MySQL datadir & socket directory |
+| `--threads <N>` | No | `8` | Worker thread count for Ultraverse parallel replay |
+
+### 3. Web UI Tabs & Features
+
+The web UI supports **English (default)** and **Japanese (`EN` | `日本語`)** via the header toggle:
+- **Dataset Description** (default tab): Explains the dunnhumby *The Complete Journey* + e-Stat rice dataset, per-household rice consumption model, checkpoint boundary, total transactions, and all 7 stored procedures.
+- **DB Creation**: Click **Create DB** (changes to **Re-create DB** once ready) to build the combined faulty MySQL DB, `checkpoint.sql`, `statelogd`, `make_cluster`, and `prepare-common` with 0.1-second live progress updates. Persisted state is automatically reused across server restarts, and all 12 MySQL tables can be browsed via radio buttons with paginated **More (+50 rows)** loading.
+- **What-if Analysis**: Choose **Scenario 1** (Modify Specific Transaction), **Scenario 2** (Add Specific Transaction), or **Scenario 3** (Delete Specific Transaction), select **Ultraverse replay** or **full-replay**, click **Load Checkpoint** (overlaps `prepare-unique` concurrently with checkpoint loading), then **Replay** (with 0.1-second live transaction progress and **Cancel** support) to view total execution time and exact **Before → After** changed records per table.
+
+---
+
 ## Quick Start (Standalone Tests)
 
 Standalone scripts run workloads without BenchBase. They automatically download MySQL, generate data, execute transactions, and run Ultraverse state changes.
@@ -247,7 +327,8 @@ Ultraverse uses a JSON configuration file for all settings. Create a config file
     "threadCount": 0,
     "backupFile": "checkpoint-epinions.backup",
     "keepIntermediateDatabase": false,
-    "rangeComparisonMethod": "eqonly"
+    "rangeComparisonMethod": "eqonly",
+    "transitiveRowSelection": false
   }
 }
 ```
@@ -545,6 +626,23 @@ The output files are as follows: epinions.ulttables, epinions.ultindex, epinions
 
 **<u>Step 3.</u>** Prepare the state change (rollback/prepend). This generates `benchbase.ultreplayplan` in the state log path.
 
+**Recommended (Split & Concurrent Prepare — reusable across multiple scenarios):**
+Run `prepare-common` **once** after `make_cluster` to precompute the scenario-independent summary (`benchbase.ultprepcommon`):
+```console
+$ $ULTRAVERSE_HOME/db_state_change ultraverse.json prepare-common
+```
+Then run `prepare-unique` for each rollback/prepend scenario (reusing `.ultprepcommon`), or chain it with `:replay` to overlap `prepare-unique` concurrently with checkpoint backup loading (`LOAD BACKUP`):
+```console
+# Separate prepare-unique then replay
+$ $ULTRAVERSE_HOME/db_state_change ultraverse.json prepare-unique:rollback=2,32
+$ $ULTRAVERSE_HOME/db_state_change --replay-from 0 ultraverse.json replay
+
+# Combined: overlaps LOAD BACKUP and prepare-unique concurrently, then immediately replays
+$ $ULTRAVERSE_HOME/db_state_change --replay-from 0 ultraverse.json prepare-unique:rollback=2,32:replay
+```
+
+**Monolithic prepare (legacy single-step, still supported):**
+
 **Rollback only:**
 ```console
 $ $ULTRAVERSE_HOME/db_state_change ultraverse.json rollback=2,32
@@ -624,7 +722,9 @@ Options:
 
 | Action | Description |
 |--------|-------------|
-| `make_cluster` | Create cluster/index files |
+| `make_cluster` | Create cluster/index files (`.ultcluster`, `.ultindex`, `.ultcolumns`, `.ulttables`) |
+| `prepare-common` | Precompute scenario-independent prepare summary (`.ultprepcommon`) once for reuse |
+| `prepare-unique` | Run fast in-memory scenario-unique prepare using `.ultprepcommon` (combine with `rollback=`/`prepend=`; chain with `:replay` to overlap concurrently with `LOAD BACKUP`) |
 | `rollback=gid1,gid2,...` | Mark GIDs for rollback |
 | `rollback=-` | Read GIDs from stdin |
 | `prepend=gid,sqlfile` | Prepend SQL before GID |
@@ -690,23 +790,6 @@ After modifying, rebuild:
 $ cmake --build build --target db_state_change
 ```
 
-
-## Native marketDataGen Demo
-
-The [market settlement demo](scripts/market_demo/README.md) converts the supplied
-DuckDB observations into MySQL CALL transactions and runs the locally built
-Ultraverse tools against an isolated MySQL instance. It compares full replay,
-row-pruning-disabled replay, and combined column/row analysis, checking every
-business-table row and column against the corrected full-replay database.
-
-```bash
-uv run scripts/market_demo/run.py --steps 2 --output /tmp/market-demo-small
-uv run scripts/market_demo/run.py --steps 0 --output /tmp/market-demo-full
-```
-
-This demonstrates price correction and settlement with fixed observed quantities;
-it does not replay the complete Python market simulation. See the demo README for
-prerequisites, measurement definitions, and the same-row reconstruction limitation.
 
 ## MySQL Useful Commands
 

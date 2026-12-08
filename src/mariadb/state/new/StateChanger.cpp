@@ -142,7 +142,7 @@ namespace ultraverse::state::v2 {
             StateChangerIO io;
             io.stateLogReader = std::make_unique<StateLogReader>(plan.stateLogPath(), plan.stateLogName());
             io.clusterStore = std::make_unique<FileStateClusterStore>(plan.stateLogPath(), plan.stateLogName());
-            io.backupLoader = std::make_unique<MySQLBackupLoader>(plan.dbHost(), plan.dbUsername(), plan.dbPassword());
+            io.backupLoader = std::make_unique<MySQLBackupLoader>(plan.dbHost(), plan.dbUsername(), plan.dbPassword(), plan.dbPort());
             io.closeStandardFds = true;
             return io;
         }
@@ -158,7 +158,11 @@ namespace ultraverse::state::v2 {
         _dbHandlePool(dbHandlePool),
         _mode(OperationMode::NORMAL),
         _plan(plan),
-        _intermediateDBName(fmt::format("ult_intermediate_{}_{}", (int) time(nullptr), getpid())), // FIXME
+        _intermediateDBName(
+            plan.existingIntermediateDBName().empty()
+                ? fmt::format("ult_intermediate_{}_{}", (int) time(nullptr), getpid())
+                : plan.existingIntermediateDBName()
+        ),
         _reader(std::move(io.stateLogReader)),
         _clusterStore(std::move(io.clusterStore)),
         _backupLoader(std::move(io.backupLoader)),
@@ -177,7 +181,7 @@ namespace ultraverse::state::v2 {
         }
 
         if (_backupLoader == nullptr) {
-            _backupLoader = std::make_unique<MySQLBackupLoader>(plan.dbHost(), plan.dbUsername(), plan.dbPassword());
+            _backupLoader = std::make_unique<MySQLBackupLoader>(plan.dbHost(), plan.dbUsername(), plan.dbPassword(), plan.dbPort());
         }
     }
     
@@ -186,10 +190,13 @@ namespace ultraverse::state::v2 {
         _mode = OperationMode::FULL_REPLAY;
         StateChangeReport report(StateChangeReport::EXECUTE, _plan);
         
-        createIntermediateDB();
+        const bool useExisting = !_plan.existingIntermediateDBName().empty();
+        if (!useExisting) {
+            createIntermediateDB();
+        }
         report.setIntermediateDBName(_intermediateDBName);
         
-        if (!_plan.dbDumpPath().empty()) {
+        if (!useExisting && !_plan.dbDumpPath().empty()) {
             auto load_backup_start = std::chrono::steady_clock::now();
             loadBackup(_intermediateDBName, _plan.dbDumpPath());
             
@@ -201,6 +208,10 @@ namespace ultraverse::state::v2 {
             std::chrono::duration<double> time = load_backup_end - load_backup_start;
             _logger->info("LOAD BACKUP END: {}s elapsed", time.count());
             report.setSQLLoadTime(time.count());
+        } else {
+            auto dbHandle = _dbHandlePool.take();
+            updatePrimaryKeys(dbHandle->get(), 0);
+            updateForeignKeys(dbHandle->get(), 0);
         }
         
         _logger->info("opening state log");
@@ -208,6 +219,13 @@ namespace ultraverse::state::v2 {
         
         _isRunning = true;
         
+        auto dbHandle = _dbHandlePool.take();
+        auto &handle = dbHandle->get();
+        handle.executeQuery("COMMIT");
+        handle.executeQuery("SET sql_log_bin=0");
+        handle.executeQuery("USE " + _intermediateDBName);
+        handle.executeQuery("SET autocommit=0");
+
         auto phase_main_start = std::chrono::steady_clock::now();
         
         while (_reader->nextHeader()) {
@@ -223,13 +241,9 @@ namespace ultraverse::state::v2 {
                 _logger->info("skipping rollback transaction #{}", gid);
                 continue;
             }
-            
-            auto dbHandle = _dbHandlePool.take();
-            auto &handle = dbHandle->get();
  
             // _logger->info("replaying transaction #{}", gid);
             
-            handle.executeQuery("USE " + _intermediateDBName);
             handle.executeQuery("START TRANSACTION");
             
             bool isProcedureCall = transaction->flags() & Transaction::FLAG_IS_PROCEDURE_CALL;
@@ -260,6 +274,9 @@ namespace ultraverse::state::v2 {
             
             handle.executeQuery("COMMIT");
             executedTransactions++;
+            if (executedTransactions % 2000 == 0) {
+                _logger->info("fullReplay(): executed {} transactions", executedTransactions);
+            }
         }
         
         
@@ -411,6 +428,53 @@ namespace ultraverse::state::v2 {
         }
         
         _context->foreignKeys = foreignKeys;
+    }
+
+    void StateChanger::updateAutoIncrementColumns(mariadb::DBHandle &dbHandle, uint64_t timestamp, std::string schemaName) {
+        (void) timestamp;
+        std::scoped_lock _lock(_context->contextLock);
+
+        std::unordered_set<std::string> autoIncrementColumns;
+
+        if (schemaName.empty()) {
+            schemaName = _intermediateDBName;
+        }
+
+        const auto query =
+            QUERY_TAG_STATECHANGE +
+            fmt::format(
+                "SELECT TABLE_NAME, COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = '{}' AND EXTRA LIKE '%auto_increment%'",
+                schemaName
+            );
+
+        if (dbHandle.executeQuery(query) != 0) {
+            _logger->error("cannot fetch auto_increment columns: {}", dbHandle.lastError());
+            throw std::runtime_error(dbHandle.lastError());
+        }
+
+        auto result = dbHandle.storeResult();
+        if (result == nullptr) {
+            _logger->warn("updateAutoIncrementColumns(): empty result; continuing without auto_increment column metadata");
+            _context->autoIncrementColumns.clear();
+            return;
+        }
+
+        std::vector<std::string> row;
+        while (result->next(row)) {
+            if (row.size() < 2) {
+                continue;
+            }
+
+            std::string table(std::move(utility::toLower(row[0])));
+            std::string column(std::move(utility::toLower(row[1])));
+            std::string fullName = table + "." + column;
+
+            _logger->trace("updateAutoIncrementColumns(): adding auto_increment column: {}", fullName);
+
+            autoIncrementColumns.insert(std::move(fullName));
+        }
+
+        _context->autoIncrementColumns = std::move(autoIncrementColumns);
     }
 
     void StateChanger::applyStatementContext(mariadb::DBHandle &dbHandle, const Query &query) {

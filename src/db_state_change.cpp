@@ -26,6 +26,20 @@ namespace ultraverse {
     ActionType::Value MakeClusterAction::type() {
         return ActionType::MAKE_CLUSTER;
     }
+
+    PrepareCommonAction::PrepareCommonAction() {
+    }
+
+    ActionType::Value PrepareCommonAction::type() {
+        return ActionType::PREPARE_COMMON;
+    }
+
+    PrepareUniqueAction::PrepareUniqueAction() {
+    }
+
+    ActionType::Value PrepareUniqueAction::type() {
+        return ActionType::PREPARE_UNIQUE;
+    }
     
     RollbackAction::RollbackAction(gid_t gid):
         _gid(gid)
@@ -109,6 +123,7 @@ namespace ultraverse {
             "    --gid-range START...END    GID range to process\n"
             "    --skip-gids GID1,GID2,...  GIDs to skip\n"
             "    --replay-from GID          Replay all transactions from GID before executing replay plan\n"
+            "    --use-intermediate-db DB   Reuse an already-loaded intermediate DB (skip CREATE & LOAD BACKUP)\n"
             "    --no-exec-replace-query    Do not execute replace queries; print them for manual run\n"
             "    --dry-run                  Dry run mode\n"
             "    -v                         set logger level to DEBUG\n"
@@ -120,6 +135,8 @@ namespace ultraverse {
             "\n"
             "Actions:\n"
             "    make_cluster               Create cluster files\n"
+            "    prepare-common             Precompute scenario-independent prepare summary (.ultprepcommon)\n"
+            "    prepare-unique             Run scenario-unique prepare using .ultprepcommon (combine with rollback/prepend)\n"
             "    rollback=gid1,gid2,...     Rollback specified GIDs\n"
             "    auto-rollback=ratio        Auto-select rollback targets by ratio\n"
             "    prepend=gid,sqlfile        Prepend SQL file before GID\n"
@@ -138,6 +155,7 @@ namespace ultraverse {
         gid_t startGid = 0;
         gid_t endGid = 0;
         gid_t replayFromGid = 0;
+        std::string existingIntermediateDB;
         std::vector<uint64_t> skipGids;
 
         auto trim = [](std::string value) {
@@ -154,6 +172,7 @@ namespace ultraverse {
             {"gid-range", required_argument, 0, 's'},
             {"skip-gids", required_argument, 0, 'S'},
             {"replay-from", required_argument, 0, 'R'},
+            {"use-intermediate-db", required_argument, 0, 'I'},
             {"no-exec-replace-query", no_argument, 0, 'M'},
             {"dry-run", no_argument, 0, 'D'},
             {0, 0, 0, 0}
@@ -224,6 +243,14 @@ namespace ultraverse {
                         return 1;
                     }
                     replayFromSet = true;
+                    break;
+                }
+                case 'I': {
+                    existingIntermediateDB = optarg != nullptr ? std::string(optarg) : "";
+                    if (existingIntermediateDB.empty()) {
+                        _logger->error("invalid --use-intermediate-db value");
+                        return 1;
+                    }
                     break;
                 }
                 case '?':
@@ -297,6 +324,14 @@ namespace ultraverse {
         bool makeClusterMap = std::find_if(actions.begin(), actions.end(), [](auto &action) {
             return std::dynamic_pointer_cast<MakeClusterAction>(action) != nullptr;
         }) != actions.end();
+
+        bool prepareCommon = std::find_if(actions.begin(), actions.end(), [](auto &action) {
+            return std::dynamic_pointer_cast<PrepareCommonAction>(action) != nullptr;
+        }) != actions.end();
+
+        bool prepareUnique = std::find_if(actions.begin(), actions.end(), [](auto &action) {
+            return std::dynamic_pointer_cast<PrepareUniqueAction>(action) != nullptr;
+        }) != actions.end();
         
         bool fullReplay = std::find_if(actions.begin(), actions.end(), [](auto &action) {
             return std::dynamic_pointer_cast<FullReplayAction>(action) != nullptr;
@@ -312,6 +347,9 @@ namespace ultraverse {
         
         if (makeClusterMap && actions.size() > 1) {
             throw std::runtime_error("make_clustermap cannot be executed with other actions.");
+        }
+        if (prepareCommon && actions.size() > 1) {
+            throw std::runtime_error("prepare-common cannot be executed with other actions.");
         }
         
         /*
@@ -336,6 +374,7 @@ namespace ultraverse {
 
         changePlan.setKeyColumnGroups(utility::parseKeyColumnGroups(config.keyColumns));
         changePlan.setDisableRowPruning(config.stateChange.disableRowPruning);
+        changePlan.setTransitiveRowSelection(config.stateChange.transitiveRowSelection);
 
         for (const auto &entry : config.columnAliases) {
             for (const auto &alias : entry.second) {
@@ -352,6 +391,7 @@ namespace ultraverse {
         changePlan.setExecuteReplaceQuery(executeReplaceQuery);
 
         changePlan.setDBHost(config.database.host);
+        changePlan.setDBPort(config.database.port);
         changePlan.setDBUsername(config.database.username);
         changePlan.setDBPassword(config.database.password);
         changePlan.setDryRun(dryRun);
@@ -365,6 +405,9 @@ namespace ultraverse {
         }
         if (replayFromSet) {
             changePlan.setReplayFromGid(replayFromGid);
+        }
+        if (!existingIntermediateDB.empty()) {
+            changePlan.setExistingIntermediateDBName(existingIntermediateDB);
         }
 
         const char *reportEnv = std::getenv("ULTRAVERSE_REPORT_NAME");
@@ -415,29 +458,23 @@ namespace ultraverse {
         
         if (makeClusterMap) {
             stateChanger.makeCluster();
+        } else if (prepareCommon) {
+            stateChanger.prepareCommon();
         } else if (fullReplay) {
-            /*
-            if (!confirm("Proceed?")) {
-                return 2;
-            }
-             */
-            
             stateChanger.fullReplay();
+        } else if (prepareUnique && replay) {
+            describeActions(actions);
+            stateChanger.prepareUniqueAndReplay();
         } else if (replay) {
             stateChanger.replay();
         } else if (autoRollback) {
             stateChanger.bench_prepareRollback();
+        } else if (prepareUnique) {
+            describeActions(actions);
+            stateChanger.prepareUnique();
         } else  {
             describeActions(actions);
-            
-            /*
-            if (!confirm("Proceed?")) {
-                return 2;
-            }
-             */
-            
             stateChanger.prepare();
-            // stateChanger.start();
         }
        
         return 0;
@@ -638,6 +675,10 @@ namespace ultraverse {
             
             if (action == "make_cluster") {
                 actions.emplace_back(std::make_shared<MakeClusterAction>());
+            } else if (action == "prepare-common") {
+                actions.emplace_back(std::make_shared<PrepareCommonAction>());
+            } else if (action == "prepare-unique") {
+                actions.emplace_back(std::make_shared<PrepareUniqueAction>());
             } else if (action == "rollback") {
                 if (strArgs == "-") {
                     std::cin >> strArgs;

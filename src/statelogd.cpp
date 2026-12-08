@@ -138,6 +138,19 @@ public:
         _stateLogName = config.stateLog.path + "/" + config.stateLog.name;
         _keyColumnGroups = utility::parseKeyColumnGroups(config.keyColumns);
         _keyColumns = utility::flattenKeyColumnGroups(_keyColumnGroups);
+        {
+            std::unordered_set<std::string> seenKeys;
+            seenKeys.reserve(_keyColumns.size() + config.columnAliases.size());
+            for (const auto &kc : _keyColumns) {
+                seenKeys.insert(utility::toLower(kc));
+            }
+            for (const auto &aliasEntry : config.columnAliases) {
+                const auto lowered = utility::toLower(aliasEntry.first);
+                if (!lowered.empty() && seenKeys.insert(lowered).second) {
+                    _keyColumns.push_back(lowered);
+                }
+            }
+        }
         _threadNum = config.statelogd.threadCount > 0
             ? config.statelogd.threadCount
             : std::thread::hardware_concurrency() + 1;
@@ -287,7 +300,36 @@ public:
                     }
 
                     const auto &statement = queryEvent->statement();
-                    if (statement == "COMMIT" || statement == "ROLLBACK") {
+                    if (statement == "ROLLBACK") {
+                        currentTransaction = std::make_shared<PendingTransaction>();
+                        pendingRowQueryEvent = nullptr;
+                        break;
+                    }
+                    if (statement == "COMMIT") {
+                        if (!currentTransaction->queries.empty()) {
+                            gid_t gid = global_gid++;
+                            auto pendingTxn = _taskExecutor->post<std::shared_ptr<state::v2::Transaction>>(
+                                [this, currentTransaction = std::move(currentTransaction), gid]() {
+                                    while (!currentTransaction->queries.empty()) {
+                                        auto promise = std::move(currentTransaction->queries.front());
+                                        currentTransaction->queries.pop();
+
+                                        currentTransaction->queryObjs.push(
+                                            promise->get_future().get()
+                                        );
+                                    }
+
+                                    return processTransactionIDEvent(currentTransaction, gid);
+                                });
+                            {
+                                std::unique_lock<std::mutex> lock(_txnQueueMutex);
+                                _txnQueueCv.wait(lock, [this]() {
+                                    return _pendingTransactions.size() < kMaxPendingTransactions;
+                                });
+                                _pendingTransactions.push(std::move(pendingTxn));
+                            }
+                            _txnQueueCv.notify_one();
+                        }
                         currentTransaction = std::make_shared<PendingTransaction>();
                         pendingRowQueryEvent = nullptr;
                         break;
@@ -568,6 +610,7 @@ public:
         }
         
         std::shared_ptr<state::v2::Query> firstQuery;
+        std::shared_ptr<state::v2::Query> hintQuery;
         std::shared_ptr<state::v2::Query> firstContextQuery;
         
         while (!queries.empty()) {
@@ -579,6 +622,9 @@ public:
             }
             
             if (isProcedureHint(pendingQuery->statement())) {
+                if (hintQuery == nullptr) {
+                    hintQuery = pendingQuery;
+                }
                 continue;
             }
             
@@ -615,6 +661,9 @@ public:
             if (firstQuery != nullptr) {
                 procCallQuery->setDatabase(firstQuery->database());
                 procCallQuery->setTimestamp(firstQuery->timestamp());
+            } else if (hintQuery != nullptr) {
+                procCallQuery->setDatabase(hintQuery->database());
+                procCallQuery->setTimestamp(hintQuery->timestamp());
             }
             if (firstContextQuery != nullptr && firstContextQuery->hasStatementContext()) {
                 procCallQuery->setStatementContext(firstContextQuery->statementContext());
@@ -748,7 +797,11 @@ public:
     
     std::shared_ptr<state::v2::Transaction> processTransactionIDEvent(std::shared_ptr<PendingTransaction> transaction, gid_t gid) {
         if (transaction->tidEvent == nullptr) {
-            _logger->error("Transaction ID event is not available: {}", gid);
+            if (transaction->procCall != nullptr) {
+                _logger->debug("COMMIT-finalized procedure transaction (no XID): gid {}", gid);
+            } else {
+                _logger->debug("COMMIT-finalized transaction (no XID): gid {}", gid);
+            }
         } else {
             _logger->info("Transaction ID #{} processed.", transaction->tidEvent->transactionId());
         }
@@ -1054,8 +1107,14 @@ public:
                 case nlohmann::json::value_t::number_integer:
                     data.Set(elem.get<int64_t>());
                     break;
-                case nlohmann::json::value_t::number_unsigned:
-                    data.Set(elem.get<uint64_t>());
+                case nlohmann::json::value_t::number_unsigned: {
+                    const auto uval = elem.get<uint64_t>();
+                    if (uval <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                        data.Set(static_cast<int64_t>(uval));
+                    } else {
+                        data.Set(uval);
+                    }
+                }
                     break;
                 case nlohmann::json::value_t::number_float:
                     data.Set(elem.get<double>());

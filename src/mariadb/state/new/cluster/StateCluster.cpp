@@ -142,6 +142,20 @@ namespace ultraverse::state::v2 {
             }
             return utility::toLower(resolved);
         }
+
+        bool isSinglePointRange(const StateRange &range) {
+            if (range.wildcard()) {
+                return false;
+            }
+            const auto *vec = range.GetRange();
+            if (vec == nullptr || vec->size() != 1) {
+                return false;
+            }
+            const auto &seg = (*vec)[0];
+            return !seg.begin.IsNone() && !seg.end.IsNone() &&
+                   seg.begin.IsEqual() && seg.end.IsEqual() &&
+                   seg.begin == seg.end;
+        }
     }
     
     StateCluster::Cluster::Cluster(): read(), write() {
@@ -152,9 +166,26 @@ namespace ultraverse::state::v2 {
         read(other.read),
         write(other.write),
         pendingRead(other.pendingRead),
-        pendingWrite(other.pendingWrite)
+        pendingWrite(other.pendingWrite),
+        pendingReadPoints(other.pendingReadPoints),
+        pendingWritePoints(other.pendingWritePoints)
     {
-    
+        rebuildNonPointIndex();
+    }
+
+    void StateCluster::Cluster::rebuildNonPointIndex() {
+        nonPointRead.clear();
+        for (const auto &entry : read) {
+            if (!isSinglePointRange(entry.first)) {
+                nonPointRead.push_back(&entry);
+            }
+        }
+        nonPointWrite.clear();
+        for (const auto &entry : write) {
+            if (!isSinglePointRange(entry.first)) {
+                nonPointWrite.push_back(&entry);
+            }
+        }
     }
     
     decltype(StateCluster::Cluster::read.begin()) StateCluster::Cluster::findByRange(StateCluster::ClusterType type, const StateRange &range) {
@@ -177,6 +208,7 @@ namespace ultraverse::state::v2 {
     
     void StateCluster::Cluster::merge(StateCluster::ClusterType type) {
         auto &cluster = type == READ ? pendingRead : pendingWrite;
+        auto &points = type == READ ? pendingReadPoints : pendingWritePoints;
         auto &mutex = type == READ ? readLock : writeLock;
         
         std::scoped_lock _lock(mutex);
@@ -193,10 +225,26 @@ namespace ultraverse::state::v2 {
             });
             
             if (it2 == merged.end()) {
-                merged.emplace_back(range, gids);
+                merged.emplace_back(std::move(range), std::move(gids));
             } else {
                 it2->first.OR_FAST(range);
                 it2->second.insert(gids.begin(), gids.end());
+            }
+        }
+
+        // If any non-point/wildcard ranges exist, fold intersecting point ranges into them.
+        if (!merged.empty() && !points.empty()) {
+            for (auto ptIt = points.begin(); ptIt != points.end(); ) {
+                auto it2 = std::find_if(merged.begin(), merged.end(), [&ptIt](const auto &pair) {
+                    return pair.first == ptIt->first || StateRange::isIntersects(pair.first, ptIt->first);
+                });
+                if (it2 != merged.end()) {
+                    it2->first.OR_FAST(ptIt->first);
+                    it2->second.insert(ptIt->second.begin(), ptIt->second.end());
+                    ptIt = points.erase(ptIt);
+                } else {
+                    ++ptIt;
+                }
             }
         }
         
@@ -219,17 +267,39 @@ namespace ultraverse::state::v2 {
     }
     
     void StateCluster::Cluster::finalize() {
+        if (read.empty() && !pendingReadPoints.empty()) {
+            read = std::move(pendingReadPoints);
+            pendingReadPoints.clear();
+        } else {
+            for (auto &pair : pendingReadPoints) {
+                auto &dst = read[pair.first];
+                dst.insert(pair.second.begin(), pair.second.end());
+            }
+            pendingReadPoints.clear();
+        }
         for (auto &pair: pendingRead) {
-            read.emplace(std::move(pair.first), std::move(pair.second));
+            auto &dst = read[pair.first];
+            dst.insert(pair.second.begin(), pair.second.end());
         }
-        
         pendingRead.clear();
-        
-        for (auto &pair: pendingWrite) {
-            write.emplace(std::move(pair.first), std::move(pair.second));
+
+        if (write.empty() && !pendingWritePoints.empty()) {
+            write = std::move(pendingWritePoints);
+            pendingWritePoints.clear();
+        } else {
+            for (auto &pair : pendingWritePoints) {
+                auto &dst = write[pair.first];
+                dst.insert(pair.second.begin(), pair.second.end());
+            }
+            pendingWritePoints.clear();
         }
-        
+        for (auto &pair: pendingWrite) {
+            auto &dst = write[pair.first];
+            dst.insert(pair.second.begin(), pair.second.end());
+        }
         pendingWrite.clear();
+
+        rebuildNonPointIndex();
     }
     
     
@@ -346,11 +416,17 @@ namespace ultraverse::state::v2 {
             return;
         }
         auto &clusterContainer = it->second;
-        auto &cluster = type == READ ? clusterContainer.pendingRead : clusterContainer.pendingWrite;
         auto &mutex = type == READ ? clusterContainer.readLock : clusterContainer.writeLock;
         
         std::scoped_lock _lock(mutex);
-        
+
+        if (isSinglePointRange(range)) {
+            auto &points = type == READ ? clusterContainer.pendingReadPoints : clusterContainer.pendingWritePoints;
+            points[range].emplace(gid);
+            return;
+        }
+
+        auto &cluster = type == READ ? clusterContainer.pendingRead : clusterContainer.pendingWrite;
         auto it2 = clusterContainer.pending_findByRange(type, range);
         
         if (it2 != cluster.end()) {
@@ -620,6 +696,400 @@ namespace ultraverse::state::v2 {
         invalidateTargetCache(resolver);
     }
 
+    std::unordered_map<std::string, std::vector<StateRange>> StateCluster::extractMutatedKeyRanges(
+        Transaction &transaction,
+        const RelationshipResolver &resolver
+    ) const {
+        std::unordered_map<std::string, std::vector<StateRange>> rangesByColumn;
+        std::unordered_set<std::string> writtenTables;
+
+        for (const auto &query : transaction.queries()) {
+            if (query == nullptr) {
+                continue;
+            }
+            for (const auto &col : query->writeColumns()) {
+                const auto tablePair = utility::splitTableName(utility::toLower(col));
+                if (!tablePair.first.empty()) {
+                    writtenTables.insert(tablePair.first);
+                }
+            }
+        }
+        for (auto it = transaction.writeSet_begin(); it != transaction.writeSet_end(); ++it) {
+            const auto &item = *it;
+            const auto tablePair = utility::splitTableName(utility::toLower(item.name));
+            if (!tablePair.first.empty()) {
+                writtenTables.insert(tablePair.first);
+            }
+        }
+
+        auto addRange = [&](const std::string &rawColumn, const StateRange &range) {
+            std::string column = normalizeColumnName(resolver, rawColumn);
+            if (column.empty()) {
+                column = utility::toLower(rawColumn);
+            }
+            if (_clusters.find(column) == _clusters.end()) {
+                return;
+            }
+            auto &vec = rangesByColumn[column];
+            if (std::find(vec.begin(), vec.end(), range) == vec.end()) {
+                vec.push_back(range);
+            }
+        };
+
+        const auto rwItemsPair = extractItems(transaction, resolver);
+        for (const auto &item : rwItemsPair.second) {
+            addRange(item.name, item.MakeRange2());
+        }
+
+        // For UPDATE/DELETE statements, identifying key columns often appear only in WHERE (readSet)
+        // on a table that the transaction writes to.
+        if (!writtenTables.empty()) {
+            for (auto it = transaction.readSet_begin(); it != transaction.readSet_end(); ++it) {
+                const auto &item = *it;
+                const auto lowered = utility::toLower(item.name);
+                const auto tablePair = utility::splitTableName(lowered);
+                if (tablePair.first.empty() || writtenTables.find(tablePair.first) == writtenTables.end()) {
+                    continue;
+                }
+
+                const auto real = resolver.resolveRowChain(item);
+                if (real != nullptr) {
+                    addRange(real->name, real->MakeRange2());
+                } else {
+                    const auto realColumn = utility::toLower(resolver.resolveChain(item.name));
+                    if (!realColumn.empty()) {
+                        addRange(realColumn, item.MakeRange2());
+                    } else if (_keyColumns.find(lowered) != _keyColumns.end()) {
+                        addRange(lowered, item.MakeRange2());
+                    }
+                }
+            }
+        }
+
+        return rangesByColumn;
+    }
+
+    std::unordered_map<std::string, std::vector<StateRange>> StateCluster::extractReadKeyRanges(
+        Transaction &transaction,
+        const RelationshipResolver &resolver
+    ) const {
+        std::unordered_map<std::string, std::vector<StateRange>> readRangesByColumn;
+        const auto rwItemsPair = extractItems(transaction, resolver);
+        if (rwItemsPair.first.empty()) {
+            return readRangesByColumn;
+        }
+
+        for (const auto &item : rwItemsPair.first) {
+            std::string column = normalizeColumnName(resolver, item.name);
+            if (column.empty()) {
+                column = utility::toLower(item.name);
+            }
+            if (_clusters.find(column) == _clusters.end()) {
+                continue;
+            }
+            auto range = item.MakeRange2();
+            auto &vec = readRangesByColumn[column];
+            if (std::find(vec.begin(), vec.end(), range) == vec.end()) {
+                vec.push_back(std::move(range));
+            }
+        }
+        return readRangesByColumn;
+    }
+
+    bool StateCluster::addPropagatedTarget(const std::shared_ptr<Transaction> &transaction,
+                                           const RelationshipResolver &resolver) {
+        if (transaction == nullptr) {
+            return false;
+        }
+
+        const auto mutatedRanges = extractMutatedKeyRanges(*transaction, resolver);
+        if (mutatedRanges.empty()) {
+            return false;
+        }
+
+        std::unique_lock<std::shared_mutex> lock(_targetCacheLock);
+        if (_resolvedKeyColumnGroups.empty()) {
+            rebuildResolvedKeyColumnGroups(resolver);
+        }
+
+        bool added = false;
+        for (const auto &pair : mutatedRanges) {
+            const auto &column = pair.first;
+            for (const auto &range : pair.second) {
+                if (_propagatedWriteRanges[column].insert(range).second) {
+                    indexTargetRangeLocked(column, range);
+                    added = true;
+                }
+            }
+        }
+
+        return added;
+    }
+
+    bool StateCluster::addPropagatedTargetRanges(
+        const std::vector<std::string> &keyColumnDict,
+        const std::vector<std::pair<uint32_t, StateRange>> &mutatedRanges,
+        const RelationshipResolver &resolver
+    ) {
+        if (mutatedRanges.empty()) {
+            return false;
+        }
+
+        std::unique_lock<std::shared_mutex> lock(_targetCacheLock);
+        if (_resolvedKeyColumnGroups.empty()) {
+            rebuildResolvedKeyColumnGroups(resolver);
+        }
+
+        bool added = false;
+        for (const auto &entry : mutatedRanges) {
+            if (entry.first >= keyColumnDict.size()) {
+                continue;
+            }
+            const auto &column = keyColumnDict[entry.first];
+            if (_clusters.find(column) == _clusters.end()) {
+                continue;
+            }
+            if (_propagatedWriteRanges[column].insert(entry.second).second) {
+                indexTargetRangeLocked(column, entry.second);
+                added = true;
+            }
+        }
+
+        return added;
+    }
+
+    bool StateCluster::addPropagatedTargetRange(
+        const std::string &column,
+        const StateRange &range,
+        const RelationshipResolver &resolver
+    ) {
+        if (_clusters.find(column) == _clusters.end()) {
+            return false;
+        }
+
+        std::unique_lock<std::shared_mutex> lock(_targetCacheLock);
+        if (_resolvedKeyColumnGroups.empty()) {
+            rebuildResolvedKeyColumnGroups(resolver);
+        }
+
+        if (_propagatedWriteRanges[column].insert(range).second) {
+            indexTargetRangeLocked(column, range);
+            return true;
+        }
+        return false;
+    }
+
+    std::vector<gid_t> StateCluster::getWritersForRange(
+        const std::string &column,
+        const StateRange &range,
+        gid_t minGidInclusive
+    ) const {
+        std::vector<gid_t> result;
+        auto clusterIt = _clusters.find(column);
+        if (clusterIt == _clusters.end()) {
+            return result;
+        }
+        const auto &cluster = clusterIt->second;
+
+        if (isSinglePointRange(range)) {
+            auto exactIt = cluster.write.find(range);
+            if (exactIt != cluster.write.end()) {
+                result.reserve(exactIt->second.size());
+                for (gid_t g : exactIt->second) {
+                    if (g >= minGidInclusive) {
+                        result.push_back(g);
+                    }
+                }
+            }
+            if (!cluster.nonPointWrite.empty()) {
+                std::unordered_set<gid_t> seen(result.begin(), result.end());
+                for (const auto *entryPtr : cluster.nonPointWrite) {
+                    if (entryPtr->first == range || StateRange::isIntersects(entryPtr->first, range)) {
+                        for (gid_t g : entryPtr->second) {
+                            if (g >= minGidInclusive && seen.insert(g).second) {
+                                result.push_back(g);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            std::unordered_set<gid_t> seen;
+            for (const auto &entry : cluster.write) {
+                if (entry.first == range || StateRange::isIntersects(entry.first, range)) {
+                    for (gid_t g : entry.second) {
+                        if (g >= minGidInclusive && seen.insert(g).second) {
+                            result.push_back(g);
+                        }
+                    }
+                }
+            }
+        }
+
+        std::sort(result.begin(), result.end());
+        return result;
+    }
+
+    std::vector<gid_t> StateCluster::collectPrerequisiteWriters(
+        const std::shared_ptr<Transaction> &transaction,
+        gid_t minGidInclusive,
+        gid_t maxGidExclusive,
+        const RelationshipResolver &resolver
+    ) const {
+        if (transaction == nullptr || minGidInclusive >= maxGidExclusive) {
+            return {};
+        }
+
+        const auto readRangesByColumn = extractReadKeyRanges(*transaction, resolver);
+        if (readRangesByColumn.empty()) {
+            return {};
+        }
+
+        std::vector<std::string> dict;
+        std::vector<std::pair<uint32_t, StateRange>> flat;
+        dict.reserve(readRangesByColumn.size());
+        for (const auto &pair : readRangesByColumn) {
+            const auto colId = static_cast<uint32_t>(dict.size());
+            dict.push_back(pair.first);
+            for (const auto &range : pair.second) {
+                flat.emplace_back(colId, range);
+            }
+        }
+        return collectPrerequisiteWritersFromRanges(dict, flat, minGidInclusive, maxGidExclusive);
+    }
+
+    std::vector<gid_t> StateCluster::collectPrerequisiteWritersFromRanges(
+        const std::vector<std::string> &keyColumnDict,
+        const std::vector<std::pair<uint32_t, StateRange>> &readRanges,
+        gid_t minGidInclusive,
+        gid_t maxGidExclusive
+    ) const {
+        std::vector<gid_t> result;
+        if (readRanges.empty() || minGidInclusive >= maxGidExclusive) {
+            return result;
+        }
+
+        std::unordered_map<std::string, std::vector<StateRange>> readRangesByColumn;
+        for (const auto &entry : readRanges) {
+            if (entry.first >= keyColumnDict.size()) {
+                continue;
+            }
+            const auto &column = keyColumnDict[entry.first];
+            if (_clusters.find(column) == _clusters.end()) {
+                continue;
+            }
+            readRangesByColumn[column].push_back(entry.second);
+        }
+
+        if (readRangesByColumn.empty()) {
+            return result;
+        }
+
+        const auto &groups = _resolvedKeyColumnGroups.empty() ? _keyColumnGroups : _resolvedKeyColumnGroups;
+        const auto &groupIsComposite = _resolvedKeyColumnGroups.empty() ? _groupIsComposite : _resolvedGroupIsComposite;
+
+        std::unordered_set<gid_t> collected;
+
+        auto collectWritersForColumn = [&](const std::string &column,
+                                           const std::vector<StateRange> &ranges,
+                                           std::unordered_set<gid_t> &out) {
+            auto clusterIt = _clusters.find(column);
+            if (clusterIt == _clusters.end()) {
+                return;
+            }
+            const auto &cluster = clusterIt->second;
+            for (const auto &range : ranges) {
+                if (isSinglePointRange(range)) {
+                    auto exactIt = cluster.write.find(range);
+                    if (exactIt != cluster.write.end()) {
+                        for (gid_t g : exactIt->second) {
+                            if (g >= minGidInclusive && g < maxGidExclusive) {
+                                out.insert(g);
+                            }
+                        }
+                    }
+                    for (const auto *entryPtr : cluster.nonPointWrite) {
+                        if (entryPtr->first == range || StateRange::isIntersects(entryPtr->first, range)) {
+                            for (gid_t g : entryPtr->second) {
+                                if (g >= minGidInclusive && g < maxGidExclusive) {
+                                    out.insert(g);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for (const auto &entry : cluster.write) {
+                        if (entry.first == range || StateRange::isIntersects(entry.first, range)) {
+                            for (gid_t g : entry.second) {
+                                if (g >= minGidInclusive && g < maxGidExclusive) {
+                                    out.insert(g);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        for (size_t groupIndex = 0; groupIndex < groups.size(); groupIndex++) {
+            const auto &group = groups[groupIndex];
+            if (group.empty()) {
+                continue;
+            }
+
+            const bool isComposite =
+                groupIndex < groupIsComposite.size() && groupIsComposite[groupIndex];
+
+            if (isComposite) {
+                bool allPresent = true;
+                for (const auto &col : group) {
+                    if (readRangesByColumn.find(col) == readRangesByColumn.end()) {
+                        allPresent = false;
+                        break;
+                    }
+                }
+                if (!allPresent) {
+                    continue;
+                }
+
+                std::unordered_set<gid_t> intersection;
+                bool first = true;
+                for (const auto &col : group) {
+                    std::unordered_set<gid_t> colWriters;
+                    collectWritersForColumn(col, readRangesByColumn.at(col), colWriters);
+                    if (first) {
+                        intersection = std::move(colWriters);
+                        first = false;
+                    } else {
+                        std::unordered_set<gid_t> next;
+                        for (gid_t g : intersection) {
+                            if (colWriters.find(g) != colWriters.end()) {
+                                next.insert(g);
+                            }
+                        }
+                        intersection = std::move(next);
+                    }
+                    if (intersection.empty()) {
+                        break;
+                    }
+                }
+                collected.insert(intersection.begin(), intersection.end());
+            } else {
+                for (const auto &col : group) {
+                    auto it = readRangesByColumn.find(col);
+                    if (it == readRangesByColumn.end()) {
+                        continue;
+                    }
+                    collectWritersForColumn(col, it->second, collected);
+                }
+            }
+        }
+
+        result.assign(collected.begin(), collected.end());
+        std::sort(result.begin(), result.end());
+        return result;
+    }
+
     void StateCluster::normalizeWithResolver(const RelationshipResolver &resolver) {
         std::vector<std::vector<std::string>> normalizedGroups;
         normalizedGroups.reserve(_keyColumnGroups.size());
@@ -659,22 +1129,67 @@ namespace ultraverse::state::v2 {
             }
         }
 
+        // Fast path: if all loaded cluster keys are already canonical and have no pending entries
+        // (always true when loading a previously normalized .ultcluster file), avoid copying & re-merging
+        // tens of thousands of StateRange entries.
+        bool alreadyNormalized = true;
+        for (const auto &pair : _clusters) {
+            auto normalized = normalizeColumnName(resolver, pair.first);
+            if (normalized != pair.first ||
+                !pair.second.pendingRead.empty() ||
+                !pair.second.pendingWrite.empty() ||
+                !pair.second.pendingReadPoints.empty() ||
+                !pair.second.pendingWritePoints.empty()) {
+                alreadyNormalized = false;
+                break;
+            }
+        }
+        if (alreadyNormalized) {
+            for (const auto &keyColumn : _keyColumns) {
+                if (_clusters.find(keyColumn) == _clusters.end()) {
+                    _clusters.emplace(keyColumn, Cluster{});
+                }
+            }
+            _resolvedKeyColumnGroups = _keyColumnGroups;
+            _resolvedGroupIsComposite = _groupIsComposite;
+            return;
+        }
+
         std::unordered_map<std::string, Cluster> normalizedClusters;
         normalizedClusters.reserve(std::max(_clusters.size(), _keyColumns.size()));
 
         auto appendCluster = [&normalizedClusters](const std::string &key, const Cluster &cluster) {
             auto &target = normalizedClusters[key];
+            auto addEntry = [](Cluster::PendingClusterMap &pendingVec,
+                               Cluster::ClusterMap &pendingPts,
+                               const StateRange &r,
+                               const std::unordered_set<gid_t> &gids) {
+                if (isSinglePointRange(r)) {
+                    auto &dst = pendingPts[r];
+                    dst.insert(gids.begin(), gids.end());
+                } else {
+                    pendingVec.emplace_back(r, gids);
+                }
+            };
             for (const auto &pair : cluster.read) {
-                target.pendingRead.emplace_back(pair.first, pair.second);
+                addEntry(target.pendingRead, target.pendingReadPoints, pair.first, pair.second);
             }
             for (const auto &pair : cluster.write) {
-                target.pendingWrite.emplace_back(pair.first, pair.second);
+                addEntry(target.pendingWrite, target.pendingWritePoints, pair.first, pair.second);
             }
             for (const auto &pair : cluster.pendingRead) {
-                target.pendingRead.emplace_back(pair.first, pair.second);
+                addEntry(target.pendingRead, target.pendingReadPoints, pair.first, pair.second);
             }
             for (const auto &pair : cluster.pendingWrite) {
-                target.pendingWrite.emplace_back(pair.first, pair.second);
+                addEntry(target.pendingWrite, target.pendingWritePoints, pair.first, pair.second);
+            }
+            for (const auto &pair : cluster.pendingReadPoints) {
+                auto &dst = target.pendingReadPoints[pair.first];
+                dst.insert(pair.second.begin(), pair.second.end());
+            }
+            for (const auto &pair : cluster.pendingWritePoints) {
+                auto &dst = target.pendingWritePoints[pair.first];
+                dst.insert(pair.second.begin(), pair.second.end());
             }
         };
 
@@ -709,8 +1224,91 @@ namespace ultraverse::state::v2 {
         _resolvedGroupIsComposite = _groupIsComposite;
     }
 
+    void StateCluster::indexTargetRangeLocked(const std::string &column,
+                                              const StateRange &range,
+                                              std::optional<StateRange> *matchedReadRange,
+                                              std::optional<StateRange> *matchedWriteRange) {
+        auto clusterIt = _clusters.find(column);
+        if (clusterIt == _clusters.end()) {
+            return;
+        }
+        const auto &cluster = clusterIt->second;
+
+        std::unordered_map<StateRange, TargetGidSetRef> &cacheMap = _targetCache[column];
+        TargetGidSetRef &entry = cacheMap[range];
+
+        const bool isPoint = isSinglePointRange(range);
+
+        auto &gidIndexSet = _targetGidIndex[column];
+
+        if (entry.reads.empty()) {
+            if (isPoint) {
+                auto exactIt = cluster.read.find(range);
+                if (exactIt != cluster.read.end()) {
+                    entry.reads.push_back(&exactIt->second);
+                    gidIndexSet.insert(exactIt->second.begin(), exactIt->second.end());
+                    if (matchedReadRange != nullptr && !matchedReadRange->has_value()) {
+                        *matchedReadRange = exactIt->first;
+                    }
+                }
+                for (const auto *pairPtr : cluster.nonPointRead) {
+                    if (pairPtr->first == range || StateRange::isIntersects(pairPtr->first, range)) {
+                        entry.reads.push_back(&pairPtr->second);
+                        gidIndexSet.insert(pairPtr->second.begin(), pairPtr->second.end());
+                        if (matchedReadRange != nullptr && !matchedReadRange->has_value()) {
+                            *matchedReadRange = pairPtr->first;
+                        }
+                    }
+                }
+            } else {
+                for (const auto &pair : cluster.read) {
+                    if (pair.first == range || StateRange::isIntersects(pair.first, range)) {
+                        entry.reads.push_back(&pair.second);
+                        gidIndexSet.insert(pair.second.begin(), pair.second.end());
+                        if (matchedReadRange != nullptr && !matchedReadRange->has_value()) {
+                            *matchedReadRange = pair.first;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (entry.writes.empty()) {
+            if (isPoint) {
+                auto exactIt = cluster.write.find(range);
+                if (exactIt != cluster.write.end()) {
+                    entry.writes.push_back(&exactIt->second);
+                    gidIndexSet.insert(exactIt->second.begin(), exactIt->second.end());
+                    if (matchedWriteRange != nullptr && !matchedWriteRange->has_value()) {
+                        *matchedWriteRange = exactIt->first;
+                    }
+                }
+                for (const auto *pairPtr : cluster.nonPointWrite) {
+                    if (pairPtr->first == range || StateRange::isIntersects(pairPtr->first, range)) {
+                        entry.writes.push_back(&pairPtr->second);
+                        gidIndexSet.insert(pairPtr->second.begin(), pairPtr->second.end());
+                        if (matchedWriteRange != nullptr && !matchedWriteRange->has_value()) {
+                            *matchedWriteRange = pairPtr->first;
+                        }
+                    }
+                }
+            } else {
+                for (const auto &pair : cluster.write) {
+                    if (pair.first == range || StateRange::isIntersects(pair.first, range)) {
+                        entry.writes.push_back(&pair.second);
+                        gidIndexSet.insert(pair.second.begin(), pair.second.end());
+                        if (matchedWriteRange != nullptr && !matchedWriteRange->has_value()) {
+                            *matchedWriteRange = pair.first;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     void StateCluster::invalidateTargetCache(const RelationshipResolver &resolver) {
         _targetCache.clear();
+        _targetGidIndex.clear();
         rebuildResolvedKeyColumnGroups(resolver);
 
         auto rebuildTargets = [&](auto &targets) {
@@ -719,49 +1317,53 @@ namespace ultraverse::state::v2 {
                 cache.read.clear();
                 cache.write.clear();
 
+                const auto fallbackMutated = cache.transaction != nullptr
+                    ? extractMutatedKeyRanges(*cache.transaction, resolver)
+                    : std::unordered_map<std::string, std::vector<StateRange>>{};
+
                 for (const auto &keyColumn: _keyColumns) {
                     std::string column = resolver.resolveChain(keyColumn);
 
                     if (column.empty()) {
                         column = keyColumn;
                     }
+                    column = utility::toLower(column);
 
-                    // auto readRange = match(READ, keyColumn, cache.transaction, resolver);
                     auto writeRange = match(WRITE, column, cache.transaction, resolver);
-
-                    /*
-                    if (readRange.has_value()) {
-                        cache.read[keyColumn] = readRange.value();
-                    }
-                     */
 
                     if (writeRange.has_value()) {
                         const auto &range = writeRange.value();
                         cache.write[column] = range;
 
-                        std::unordered_map<StateRange, TargetGidSetRef> &cacheMap = _targetCache[column];
-                        TargetGidSetRef &entry = cacheMap[range];
+                        std::optional<StateRange> matchedRead;
+                        std::optional<StateRange> matchedWrite;
+                        indexTargetRangeLocked(column, range, &matchedRead, &matchedWrite);
 
-                        const auto &cluster = _clusters.at(column);
-
-                        if (entry.read == nullptr) {
-                            auto itRead = std::find_if(cluster.read.begin(), cluster.read.end(),
-                                                       [this, &range](const auto &pair) {
-                                                           return pair.first == range ||
-                                                                  StateRange::isIntersects(pair.first, range);
-                                                       });
-
-                            if (itRead != cluster.read.end()) {
-                                entry.read = &itRead->second;
-                                cache.read[column] = itRead->first;
-                            }
+                        if (matchedRead.has_value()) {
+                            cache.read[column] = *matchedRead;
                         }
+                        if (matchedWrite.has_value()) {
+                            cache.write[column] = *matchedWrite;
+                        }
+                    } else {
+                        auto fbIt = fallbackMutated.find(column);
+                        if (fbIt != fallbackMutated.end() && !fbIt->second.empty()) {
+                            StateRange mergedRange = fbIt->second.front();
+                            for (size_t idx = 1; idx < fbIt->second.size(); idx++) {
+                                mergedRange.OR_FAST(fbIt->second[idx]);
+                            }
+                            cache.write[column] = mergedRange;
 
-                        if (entry.write == nullptr) {
-                            auto itWrite = cluster.write.find(range);
-                            if (itWrite != cluster.write.end()) {
-                                entry.write = &itWrite->second;
-                                cache.write[column] = itWrite->first;
+                            std::optional<StateRange> matchedRead;
+                            std::optional<StateRange> matchedWrite;
+                            for (const auto &r : fbIt->second) {
+                                indexTargetRangeLocked(column, r, &matchedRead, &matchedWrite);
+                            }
+                            if (matchedRead.has_value()) {
+                                cache.read[column] = *matchedRead;
+                            }
+                            if (matchedWrite.has_value()) {
+                                cache.write[column] = *matchedWrite;
                             }
                         }
                     }
@@ -771,6 +1373,12 @@ namespace ultraverse::state::v2 {
 
         rebuildTargets(_rollbackTargets);
         rebuildTargets(_prependTargets);
+
+        for (const auto &pair : _propagatedWriteRanges) {
+            for (const auto &range : pair.second) {
+                indexTargetRangeLocked(pair.first, range);
+            }
+        }
     }
 
     void StateCluster::refreshTargetCache(const RelationshipResolver &resolver) {
@@ -798,15 +1406,11 @@ namespace ultraverse::state::v2 {
             size_t count = 0;
 
             for (const auto &keyColumn : group) {
-                if (_targetCache.find(keyColumn) == _targetCache.end()) {
+                auto idxIt = _targetGidIndex.find(keyColumn);
+                if (idxIt == _targetGidIndex.end()) {
                     continue;
                 }
-
-                const auto &ranges = _targetCache[keyColumn];
-
-                if (std::any_of(ranges.begin(), ranges.end(), [gid](const auto &pair) {
-                    return pair.second.contains(gid);
-                })) {
+                if (idxIt->second.find(gid) != idxIt->second.end()) {
                     count++;
                 }
             }
@@ -816,7 +1420,7 @@ namespace ultraverse::state::v2 {
                     continue;
                 } else if (count == group.size()) {
                     matched++;
-                } else {
+                } else if (!_transitiveMode) {
                     return false;
                 }
                 continue;
@@ -830,10 +1434,12 @@ namespace ultraverse::state::v2 {
         return matched > 0;
     }
     
-std::vector<std::string> StateCluster::generateReplaceQuery(const std::string &targetDB,
-                                                            const std::string &intermediateDB,
-                                                            const RelationshipResolver &resolver,
-                                                            const std::vector<ForeignKey> &foreignKeys) {
+std::vector<std::string> StateCluster::generateReplaceQuery(
+        const std::string &targetDB,
+        const std::string &intermediateDB,
+        const RelationshipResolver &resolver,
+        const std::vector<ForeignKey> &foreignKeys,
+        const std::vector<std::pair<std::string, std::string>> &columnAliases) {
         std::vector<std::string> queries;
         queries.emplace_back(fmt::format("USE {}", targetDB));
         queries.emplace_back("SET FOREIGN_KEY_CHECKS=0");
@@ -920,6 +1526,29 @@ std::vector<std::string> StateCluster::generateReplaceQuery(const std::string &t
             }
         }
 
+        if (!columnAliases.empty()) {
+            for (const auto &aliasPair : columnAliases) {
+                const auto fromExpr = utility::toLower(aliasPair.first);
+                const auto toExpr = utility::toLower(aliasPair.second);
+                const auto fromParts = utility::splitTableName(fromExpr);
+                if (fromParts.first.empty() || fromParts.second.empty() || toExpr.empty()) {
+                    continue;
+                }
+
+                auto resolvedTo = utility::toLower(resolver.resolveChain(toExpr));
+                if (resolvedTo.empty()) {
+                    resolvedTo = toExpr;
+                }
+
+                auto it = resolvedKeyColumnGroupIndex.find(resolvedTo);
+                if (it == resolvedKeyColumnGroupIndex.end()) {
+                    continue;
+                }
+
+                addProjectionColumn(fromParts.first, it->second, fromExpr);
+            }
+        }
+
         for (const auto &pair : tableProjections) {
             const auto &tableName = pair.first;
             const auto &projections = pair.second;
@@ -941,19 +1570,72 @@ std::vector<std::string> StateCluster::generateReplaceQuery(const std::string &t
 
                 for (const auto &keyColumn : projection.columns) {
                     std::string resolvedColumn = resolver.resolveChain(keyColumn);
+                    std::vector<std::string> eqValues;
+                    std::unordered_set<std::string> seenEqValues;
                     std::vector<std::string> conds;
+                    std::unordered_set<std::string> seenConds;
 
                     if (resolvedColumn.empty()) {
                         resolvedColumn = keyColumn;
                     }
 
-                    auto appendRange = [&conds, &groupWildcard, &changed, &keyColumn](const StateRange &range) {
+                    const std::string eqPrefix = keyColumn + "=";
+
+                    auto appendRange = [&](const StateRange &range) {
                         if (range.wildcard()) {
                             groupWildcard = true;
                             return;
                         }
                         changed = true;
-                        conds.push_back(fmt::format("({})", range.MakeWhereQuery(keyColumn)));
+                        auto rawExpr = range.MakeWhereQuery(keyColumn);
+                        if (rawExpr.empty()) {
+                            return;
+                        }
+
+                        // Compact simple equality atoms (`col=val` or `col=v1 OR col=v2`) into `col IN (...)`
+                        // to avoid multi-megabyte OR chains in MySQL.
+                        bool pureEquality =
+                            rawExpr.find(" AND ") == std::string::npos &&
+                            rawExpr.find('<') == std::string::npos &&
+                            rawExpr.find('>') == std::string::npos &&
+                            rawExpr.find('(') == std::string::npos &&
+                            rawExpr.find("!=") == std::string::npos;
+
+                        std::vector<std::string> parsedAtoms;
+                        if (pureEquality) {
+                            size_t pos = 0;
+                            const std::string sep = " OR ";
+                            while (pos <= rawExpr.size()) {
+                                size_t next = rawExpr.find(sep, pos);
+                                std::string token = (next == std::string::npos)
+                                    ? rawExpr.substr(pos)
+                                    : rawExpr.substr(pos, next - pos);
+                                if (token.size() > eqPrefix.size() &&
+                                    token.compare(0, eqPrefix.size(), eqPrefix) == 0) {
+                                    parsedAtoms.push_back(token.substr(eqPrefix.size()));
+                                } else {
+                                    pureEquality = false;
+                                    break;
+                                }
+                                if (next == std::string::npos) {
+                                    break;
+                                }
+                                pos = next + sep.size();
+                            }
+                        }
+
+                        if (pureEquality && !parsedAtoms.empty()) {
+                            for (auto &val : parsedAtoms) {
+                                if (seenEqValues.insert(val).second) {
+                                    eqValues.push_back(std::move(val));
+                                }
+                            }
+                        } else {
+                            auto expr = fmt::format("({})", rawExpr);
+                            if (seenConds.insert(expr).second) {
+                                conds.push_back(std::move(expr));
+                            }
+                        }
                     };
 
                     auto appendTargets = [&](const auto &targets) {
@@ -982,13 +1664,36 @@ std::vector<std::string> StateCluster::generateReplaceQuery(const std::string &t
                     if (!groupWildcard) {
                         appendTargets(_prependTargets);
                     }
+                    if (!groupWildcard) {
+                        auto propIt = _propagatedWriteRanges.find(resolvedColumn);
+                        if (propIt != _propagatedWriteRanges.end()) {
+                            for (const auto &range : propIt->second) {
+                                appendRange(range);
+                                if (groupWildcard) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
 
                     if (groupWildcard) {
                         break;
                     }
 
+                    if (eqValues.size() == 1) {
+                        auto expr = fmt::format("({}={})", keyColumn, eqValues.front());
+                        if (seenConds.insert(expr).second) {
+                            conds.push_back(std::move(expr));
+                        }
+                    } else if (eqValues.size() > 1) {
+                        auto expr = fmt::format("({} IN ({}))", keyColumn, fmt::join(eqValues, ","));
+                        if (seenConds.insert(expr).second) {
+                            conds.push_back(std::move(expr));
+                        }
+                    }
+
                     if (!conds.empty()) {
-                        whereColumns.push_back(fmt::format("{}", fmt::join(conds, " OR ")));
+                        whereColumns.push_back(fmt::format("({})", fmt::join(conds, " OR ")));
                     }
                 }
 
@@ -1119,6 +1824,8 @@ std::vector<std::string> StateCluster::generateReplaceQuery(const std::string &t
             }
             write.emplace(std::move(range), std::move(gids));
         }
+
+        rebuildNonPointIndex();
     }
 
     void StateCluster::toProtobuf(ultraverse::state::v2::proto::StateCluster *out) const {

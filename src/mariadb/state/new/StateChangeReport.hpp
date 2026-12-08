@@ -16,6 +16,8 @@ namespace ultraverse::state::v2 {
         enum OperationType {
             MAKE_CLUSTER,
             PREPARE,
+            PREPARE_COMMON,
+            PREPARE_UNIQUE,
             PREPARE_AUTO,
             EXECUTE,
         };
@@ -35,6 +37,8 @@ namespace ultraverse::state::v2 {
         void setReplaceQuery(const std::string &replaceQuery);
         
         void setSQLLoadTime(double sqlLoadTime);
+        void setPrepareUniqueTime(double prepareUniqueTime);
+        void setOverlapWallTime(double overlapWallTime);
         void setExecutionTime(double executionTime);
         
         void bench_setRollbackGids(const std::set<gid_t> &rollbackGids);
@@ -69,6 +73,8 @@ namespace ultraverse::state::v2 {
         
         /* COMMON */
         double _sqlLoadTime;
+        double _prepareUniqueTime = 0.0;
+        double _overlapWallTime = 0.0;
         double _executionTime;
         
         int _threadNum;

@@ -20,6 +20,9 @@ namespace ultraverse::state::v2 {
         
         const std::string &dbHost() const;
         void setDBHost(const std::string &dbHost);
+
+        int dbPort() const;
+        void setDBPort(int dbPort);
     
         const std::string &dbUsername() const;
         void setDBUsername(const std::string &dbUsername);
@@ -96,6 +99,11 @@ namespace ultraverse::state::v2 {
         void setPerformBenchInsert(bool performBenchInsert);
         bool disableRowPruning() const { return _disableRowPruning; }
         void setDisableRowPruning(bool value) { _disableRowPruning = value; }
+        bool transitiveRowSelection() const { return _transitiveRowSelection; }
+        void setTransitiveRowSelection(bool value) { _transitiveRowSelection = value; }
+
+        const std::string &existingIntermediateDBName() const { return _existingIntermediateDBName; }
+        void setExistingIntermediateDBName(std::string dbName) { _existingIntermediateDBName = std::move(dbName); }
         
         RangeComparisonMethod rangeComparisonMethod() const;
         void setRangeComparisonMethod(RangeComparisonMethod rangeComparisonMethod);
@@ -113,6 +121,7 @@ namespace ultraverse::state::v2 {
     
     private:
         std::string _dbHost;
+        int _dbPort;
         std::string _dbUsername;
         std::string _dbPassword;
         std::string _dbName;
@@ -151,6 +160,8 @@ namespace ultraverse::state::v2 {
 
         bool _performBenchInsert;
         bool _disableRowPruning = false;
+        bool _transitiveRowSelection = false;
+        std::string _existingIntermediateDBName;
         
         int _threadNum;
         

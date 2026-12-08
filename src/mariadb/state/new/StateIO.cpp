@@ -227,10 +227,11 @@ namespace ultraverse::state::v2 {
         _data = std::move(data);
     }
 
-    MySQLBackupLoader::MySQLBackupLoader(std::string host, std::string username, std::string password):
+    MySQLBackupLoader::MySQLBackupLoader(std::string host, std::string username, std::string password, int port):
         _host(std::move(host)),
         _username(std::move(username)),
-        _password(std::move(password))
+        _password(std::move(password)),
+        _port(port)
     {
     }
 
@@ -248,16 +249,33 @@ namespace ultraverse::state::v2 {
         if (pid == 0) {
             dup2(fd, STDIN_FILENO);
             std::string password = "-p" + _password;
+            std::string portStr = std::to_string(_port);
             const std::string mysqlPath = resolveMysqlBinaryPath();
-            int retval = execl(
-                mysqlPath.c_str(),
-                mysqlPath.c_str(),
-                "-h", _host.c_str(),
-                "-u", _username.c_str(),
-                password.c_str(),
-                dbName.c_str(),
-                nullptr
-            );
+
+            std::vector<std::string> args;
+            args.push_back(mysqlPath);
+            args.push_back("-h");
+            args.push_back(_host);
+            if (_port > 0) {
+                if (_host == "localhost" && _port != 3306) {
+                    args.push_back("--protocol=tcp");
+                }
+                args.push_back("-P");
+                args.push_back(portStr);
+            }
+            args.push_back("-u");
+            args.push_back(_username);
+            args.push_back(password);
+            args.push_back(dbName);
+
+            std::vector<char *> argv;
+            argv.reserve(args.size() + 1);
+            for (auto &arg : args) {
+                argv.push_back(arg.data());
+            }
+            argv.push_back(nullptr);
+
+            int retval = execv(mysqlPath.c_str(), argv.data());
 
             close(fd);
 

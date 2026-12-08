@@ -47,6 +47,7 @@ namespace ultraverse::state::v2 {
         
         std::vector<std::shared_ptr<NamingHistory>> tables;
         std::unordered_set<std::string> primaryKeys;
+        std::unordered_set<std::string> autoIncrementColumns;
         std::vector<ForeignKey> foreignKeys;
         
         std::unordered_map<std::string, int64_t> autoIncrements;

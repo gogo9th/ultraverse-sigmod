@@ -14,6 +14,10 @@ namespace ultraverse::state::v2 {
                 return "MAKE_CLUSTER";
             case PREPARE:
                 return "PREPARE";
+            case PREPARE_COMMON:
+                return "PREPARE_COMMON";
+            case PREPARE_UNIQUE:
+                return "PREPARE_UNIQUE";
             case PREPARE_AUTO:
                 return "PREPARE_AUTO";
             case EXECUTE:
@@ -67,6 +71,14 @@ namespace ultraverse::state::v2 {
     void StateChangeReport::setSQLLoadTime(double sqlLoadTime) {
         _sqlLoadTime = sqlLoadTime;
     }
+
+    void StateChangeReport::setPrepareUniqueTime(double prepareUniqueTime) {
+        _prepareUniqueTime = prepareUniqueTime;
+    }
+
+    void StateChangeReport::setOverlapWallTime(double overlapWallTime) {
+        _overlapWallTime = overlapWallTime;
+    }
     
     void StateChangeReport::setExecutionTime(double executionTime) {
         _executionTime = executionTime;
@@ -90,15 +102,22 @@ namespace ultraverse::state::v2 {
         
         document.emplace("operationType", operationTypeToString(_operationType));
         document.emplace("intermediateDBName", _intermediateDBName);
-        if (_operationType == PREPARE || _operationType == PREPARE_AUTO) {
+        if (_operationType == PREPARE || _operationType == PREPARE_UNIQUE || _operationType == PREPARE_AUTO) {
             document.emplace("selectionCounts", _selectionCounts);
         }
         if (_operationType == EXECUTE) {
             document.emplace("executedGidCount", _executedGidCount);
             document.emplace("preReplayGidCount", _preReplayGidCount);
+            if (_prepareUniqueTime > 0.0 || _overlapWallTime > 0.0) {
+                document.emplace("prepareUniqueTime", _prepareUniqueTime);
+                document.emplace("overlapWallTime", _overlapWallTime);
+                document.emplace("replayGidCount", _replayGidCount);
+                document.emplace("totalCount", _totalCount);
+                document.emplace("selectionCounts", _selectionCounts);
+            }
         }
         
-        if (_operationType == PREPARE) {
+        if (_operationType == PREPARE || _operationType == PREPARE_UNIQUE) {
             json rollbackGids;
             for (const auto &gid: _rollbackGids) {
                 rollbackGids.emplace_back(gid);
@@ -107,6 +126,10 @@ namespace ultraverse::state::v2 {
             document.emplace("rollbackGids", rollbackGids);
             document.emplace("replaceQuery", _replaceQuery);
             document.emplace("replayGidCount", _replayGidCount);
+            document.emplace("totalCount", _totalCount);
+        }
+
+        if (_operationType == PREPARE_COMMON) {
             document.emplace("totalCount", _totalCount);
         }
         

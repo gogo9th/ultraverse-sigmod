@@ -32,7 +32,9 @@ namespace ultraverse::state::v2 {
     class StateCluster;
     class CachedRelationshipResolver;
     class StateRelationshipResolver;
+    class StateChangeReport;
     struct StateChangeReplayPlan;
+    struct PrepareCommonSummary;
 
     namespace OperationMode {
         enum Value {
@@ -52,6 +54,21 @@ namespace ultraverse::state::v2 {
         void makeCluster();
         
         void prepare();
+
+        /**
+         * @brief 모든 시나리오에 공통되는 사전 분석(.ultprepcommon)을 1회 수행한다.
+         */
+        void prepareCommon();
+
+        /**
+         * @brief 사전 구축된 .ultprepcommon 위에서 시나리오별 고유 분석을 수행해 .ultreplayplan을 생성한다.
+         */
+        void prepareUnique();
+
+        /**
+         * @brief 체크포인트 백업 로딩(LOAD BACKUP)과 prepare-unique를 동시에 실행한 뒤 바로 replay를 수행한다.
+         */
+        void prepareUniqueAndReplay();
         
         /**
          * @brief 벤치마크용: auto-rollback 액션.
@@ -85,7 +102,20 @@ namespace ultraverse::state::v2 {
             const std::function<bool(gid_t, size_t)> &isRollbackTarget,
             const std::function<std::optional<std::string>(gid_t)> &userQueryPath,
             const std::function<bool(gid_t)> &shouldRevalidateTarget);
+
+        ReplayAnalysisResult analyzeReplayPlanFromCommon(
+            const PrepareCommonSummary &summary,
+            StateCluster &rowCluster,
+            CachedRelationshipResolver &cachedResolver,
+            StateChangeReplayPlan *replayPlan,
+            const std::function<bool(gid_t, size_t)> &isRollbackTarget,
+            const std::function<std::optional<std::string>(gid_t)> &userQueryPath,
+            const std::function<bool(gid_t)> &shouldRevalidateTarget);
         
+        ReplayAnalysisResult runPrepareUniqueCore(StateChangeReplayPlan &replayPlan, double &elapsedSeconds);
+
+        void executeReplayLoaded(const StateChangeReplayPlan &replayPlan, StateChangeReport &report);
+
         void replayThreadMain(int workerId,
                               RowGraph &rowGraph,
                               std::atomic_bool &running,
@@ -116,6 +146,11 @@ namespace ultraverse::state::v2 {
          * updates foreign keys
          */
         void updateForeignKeys(mariadb::DBHandle &dbHandle, uint64_t timestamp, std::string schemaName = "");
+
+        /**
+         * updates auto_increment columns
+         */
+        void updateAutoIncrementColumns(mariadb::DBHandle &dbHandle, uint64_t timestamp, std::string schemaName = "");
         
         int64_t getAutoIncrement(mariadb::DBHandle &dbHandle, std::string table);
         void setAutoIncrement(mariadb::DBHandle &dbHandle, std::string table, int64_t value);

@@ -3,6 +3,10 @@
 //
 
 #include <algorithm>
+#include <condition_variable>
+#include <exception>
+#include <future>
+#include <mutex>
 #include <sstream>
 
 #include <fmt/color.h>
@@ -15,10 +19,82 @@
 #include "utils/StringUtil.hpp"
 
 namespace ultraverse::state::v2 {
+    void StateChanger::prepareUniqueAndReplay() {
+        StateChangeReport report(StateChangeReport::EXECUTE, _plan);
+
+        createIntermediateDB();
+        report.setIntermediateDBName(_intermediateDBName);
+
+        // Fetch PK/FK/AUTO_INCREMENT metadata from the live DB (~5ms) before starting
+        // the concurrent LOAD BACKUP + prepare-unique overlap so _context is read-only during overlap.
+        {
+            auto dbHandle = _dbHandlePool.take();
+            updatePrimaryKeys(dbHandle->get(), 0, _plan.dbName());
+            updateForeignKeys(dbHandle->get(), 0, _plan.dbName());
+            updateAutoIncrementColumns(dbHandle->get(), 0, _plan.dbName());
+        }
+
+        auto overlapStart = std::chrono::steady_clock::now();
+
+        std::future<double> backupFuture;
+        if (!_plan.dbDumpPath().empty()) {
+            backupFuture = std::async(std::launch::async, [this]() {
+                auto load_backup_start = std::chrono::steady_clock::now();
+                loadBackup(_intermediateDBName, _plan.dbDumpPath());
+                auto load_backup_end = std::chrono::steady_clock::now();
+                std::chrono::duration<double> time = load_backup_end - load_backup_start;
+                _logger->info("LOAD BACKUP END (concurrent): {}s elapsed", time.count());
+                return time.count();
+            });
+        }
+
+        StateChangeReplayPlan replayPlan;
+        double prepareUniqueTime = 0.0;
+        ReplayAnalysisResult analysis;
+        std::exception_ptr prepareException;
+        try {
+            analysis = runPrepareUniqueCore(replayPlan, prepareUniqueTime);
+        } catch (...) {
+            prepareException = std::current_exception();
+        }
+
+        double sqlLoadTime = 0.0;
+        if (backupFuture.valid()) {
+            sqlLoadTime = backupFuture.get();
+        }
+        if (prepareException) {
+            std::rethrow_exception(prepareException);
+        }
+
+        auto overlapEnd = std::chrono::steady_clock::now();
+        double overlapWall = std::chrono::duration<double>(overlapEnd - overlapStart).count();
+
+        _logger->info(
+            "prepareUniqueAndReplay(): overlap done (loadBackup={:.3f}s, prepareUnique={:.3f}s, overlapWall={:.3f}s, hidden={:.3f}s)",
+            sqlLoadTime,
+            prepareUniqueTime,
+            overlapWall,
+            std::max(0.0, (sqlLoadTime + prepareUniqueTime) - overlapWall)
+        );
+
+        report.setSQLLoadTime(sqlLoadTime);
+        report.setPrepareUniqueTime(prepareUniqueTime);
+        report.setOverlapWallTime(overlapWall);
+        report.setReplayGidCount(analysis.replayGids.size());
+        report.setTotalCount(analysis.totalCount);
+        report.setSelectionCounts(analysis.selectionCounts);
+
+        _plan.setReplaceQueries(replayPlan.replaceQueries);
+        executeReplayLoaded(replayPlan, report);
+    }
+
     void StateChanger::replay() {
         StateChangeReport report(StateChangeReport::EXECUTE, _plan);
         
-        createIntermediateDB();
+        const bool useExisting = !_plan.existingIntermediateDBName().empty();
+        if (!useExisting) {
+            createIntermediateDB();
+        }
         report.setIntermediateDBName(_intermediateDBName);
 
         const std::string replayPlanPath = _plan.stateLogPath() + "/" + _plan.stateLogName() + ".ultreplayplan";
@@ -27,6 +103,31 @@ namespace ultraverse::state::v2 {
         _logger->info("replay(): loaded replay plan from {} ({} gids, {} user queries)",
                       replayPlanPath, replayPlan.gids.size(), replayPlan.userQueries.size());
 
+        if (!useExisting && !_plan.dbDumpPath().empty()) {
+            auto load_backup_start = std::chrono::steady_clock::now();
+            loadBackup(_intermediateDBName, _plan.dbDumpPath());
+
+            auto dbHandle = _dbHandlePool.take();
+            updatePrimaryKeys(dbHandle->get(), 0);
+            updateForeignKeys(dbHandle->get(), 0);
+            updateAutoIncrementColumns(dbHandle->get(), 0);
+            auto load_backup_end = std::chrono::steady_clock::now();
+
+            std::chrono::duration<double> time = load_backup_end - load_backup_start;
+            _logger->info("LOAD BACKUP END: {}s elapsed", time.count());
+            report.setSQLLoadTime(time.count());
+        } else {
+            auto dbHandle = _dbHandlePool.take();
+            const std::string schemaName = useExisting ? _intermediateDBName : _plan.dbName();
+            updatePrimaryKeys(dbHandle->get(), 0, schemaName);
+            updateForeignKeys(dbHandle->get(), 0, schemaName);
+            updateAutoIncrementColumns(dbHandle->get(), 0, schemaName);
+        }
+
+        executeReplayLoaded(replayPlan, report);
+    }
+
+    void StateChanger::executeReplayLoaded(const StateChangeReplayPlan &replayPlan, StateChangeReport &report) {
         gid_t firstTargetGid = 0;
         bool hasTargetGid = false;
         if (!replayPlan.rollbackGids.empty()) {
@@ -45,29 +146,19 @@ namespace ultraverse::state::v2 {
             hasTargetGid = true;
         }
 
-        if (!_plan.dbDumpPath().empty()) {
-            auto load_backup_start = std::chrono::steady_clock::now();
-            loadBackup(_intermediateDBName, _plan.dbDumpPath());
+        {
+            std::vector<decltype(_dbHandlePool.take())> initLeases;
+            initLeases.reserve(_dbHandlePool.poolSize());
+            for (int i = 0; i < _dbHandlePool.poolSize(); i++) {
+                auto dbHandle = _dbHandlePool.take();
+                auto &handle = dbHandle->get();
 
-            auto dbHandle = _dbHandlePool.take();
-            updatePrimaryKeys(dbHandle->get(), 0);
-            updateForeignKeys(dbHandle->get(), 0);
-            auto load_backup_end = std::chrono::steady_clock::now();
-
-            std::chrono::duration<double> time = load_backup_end - load_backup_start;
-            _logger->info("LOAD BACKUP END: {}s elapsed", time.count());
-            report.setSQLLoadTime(time.count());
-        } else {
-            auto dbHandle = _dbHandlePool.take();
-            updatePrimaryKeys(dbHandle->get(), 0, _plan.dbName());
-            updateForeignKeys(dbHandle->get(), 0, _plan.dbName());
-        }
-
-        for (int i = 0; i < _dbHandlePool.poolSize(); i++) {
-            auto dbHandle = _dbHandlePool.take();
-            auto &handle = dbHandle->get();
-            
-            handle.executeQuery(fmt::format("USE {}", _intermediateDBName));
+                handle.executeQuery("COMMIT");
+                handle.executeQuery("SET sql_log_bin=0");
+                handle.executeQuery(fmt::format("USE {}", _intermediateDBName));
+                handle.executeQuery("SET autocommit=0");
+                initLeases.push_back(std::move(dbHandle));
+            }
         }
 
         size_t preReplayCount = 0;
@@ -81,7 +172,12 @@ namespace ultraverse::state::v2 {
             StateRelationshipResolver preResolver(_plan, *_context);
             CachedRelationshipResolver preCachedResolver(preResolver, 8000);
 
-            RowGraph preGraph(_plan.keyColumns(), preCachedResolver, _plan.keyColumnGroups());
+            RowGraph preGraph(
+                _plan.keyColumns(),
+                preCachedResolver,
+                _plan.keyColumnGroups(),
+                _context->autoIncrementColumns
+            );
             preGraph.setRangeComparisonMethod(_plan.rangeComparisonMethod());
 
             std::atomic_bool preRunning = true;
@@ -133,10 +229,17 @@ namespace ultraverse::state::v2 {
                 }
             });
 
+            std::mutex preGcMutex;
+            std::condition_variable preGcCv;
             std::thread gcThread([&]() {
-                while (preRunning) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(10000));
+                std::unique_lock<std::mutex> lock(preGcMutex);
+                while (preRunning.load()) {
+                    if (preGcCv.wait_for(lock, std::chrono::milliseconds(10000), [&]() { return !preRunning.load(); })) {
+                        break;
+                    }
+                    lock.unlock();
                     preGraph.gc();
+                    lock.lock();
                 }
             });
 
@@ -153,10 +256,15 @@ namespace ultraverse::state::v2 {
             _reader->close();
 
             while (!preGraph.isFinalized()) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
 
-            preRunning = false;
+            {
+                std::lock_guard<std::mutex> lock(preGcMutex);
+                preRunning = false;
+            }
+            preGcCv.notify_all();
+            preGraph.notifyEntrypointWaiters();
 
             for (auto &thread : workerThreads) {
                 if (thread.joinable()) {
@@ -187,7 +295,12 @@ namespace ultraverse::state::v2 {
         StateRelationshipResolver relationshipResolver(_plan, *_context);
         CachedRelationshipResolver cachedResolver(relationshipResolver, 8000);
 
-        RowGraph rowGraph(_plan.keyColumns(), cachedResolver, _plan.keyColumnGroups());
+        RowGraph rowGraph(
+            _plan.keyColumns(),
+            cachedResolver,
+            _plan.keyColumnGroups(),
+            _context->autoIncrementColumns
+        );
         rowGraph.setRangeComparisonMethod(_plan.rangeComparisonMethod());
 
         this->_isRunning = true;
@@ -273,12 +386,18 @@ namespace ultraverse::state::v2 {
             }
         });
         
+        std::mutex gcMutex;
+        std::condition_variable gcCv;
         std::thread gcThread([&]() {
-            while (_isRunning) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(10000));
-                
+            std::unique_lock<std::mutex> lock(gcMutex);
+            while (_isRunning.load()) {
+                if (gcCv.wait_for(lock, std::chrono::milliseconds(10000), [&]() { return !_isRunning.load(); })) {
+                    break;
+                }
+                lock.unlock();
                 // _logger->info("replay(): GC thread running...");
                 rowGraph.gc();
+                lock.lock();
             }
         });
         
@@ -297,10 +416,15 @@ namespace ultraverse::state::v2 {
         }
         
         while (!rowGraph.isFinalized()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
         
-        _isRunning = false;
+        {
+            std::lock_guard<std::mutex> lock(gcMutex);
+            _isRunning = false;
+        }
+        gcCv.notify_all();
+        rowGraph.notifyEntrypointWaiters();
         
         for (auto &thread: workerThreads) {
             if (thread.joinable()) {
@@ -344,6 +468,8 @@ namespace ultraverse::state::v2 {
             size_t executed = 0;
             size_t failed = 0;
 
+            handle.executeQuery("COMMIT");
+            handle.executeQuery("SET sql_log_bin = 1");
             handle.executeQuery("SET autocommit = 0");
             handle.executeQuery("START TRANSACTION");
 
@@ -394,10 +520,9 @@ namespace ultraverse::state::v2 {
         logger->info("thread started");
         
         while (running) {
-            auto nodeId = rowGraph.entrypoint(workerId);
+            auto nodeId = rowGraph.waitForEntrypoint(workerId, running);
             
             if (nodeId == nullptr) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 continue;
             }
             
@@ -435,7 +560,6 @@ namespace ultraverse::state::v2 {
                     
                     logger->info("replaying transaction #{}", transaction->gid());
                     
-                    handle.executeQuery("SET autocommit=0");
                     handle.executeQuery("START TRANSACTION");
                     
                     try {
@@ -489,8 +613,7 @@ namespace ultraverse::state::v2 {
                  */
                 
                 
-                node->finalized = true;
-                std::atomic_store(&node->transaction, std::shared_ptr<Transaction>{});
+                rowGraph.finalizeNode(nodeId);
             }
             
             NEXT_LOOP:

@@ -44,6 +44,8 @@ namespace ultraverse::config {
         std::string rangeComparisonMethod = "eqonly";  // "intersect" | "eqonly"
         // Ablation: keep reconstruction fallback, disable pruning of column-related rows.
         bool disableRowPruning = false;
+        // Propagate written key ranges of selected transactions to downstream hops.
+        bool transitiveRowSelection = false;
     };
 
     struct UltraverseConfig {

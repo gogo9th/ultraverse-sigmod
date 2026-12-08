@@ -45,6 +45,8 @@ namespace ultraverse::state::v2 {
         std::atomic_bool finalized = false;
         std::atomic_bool willBeRemoved = false;
         std::atomic_uint32_t pendingColumns = 0;
+        std::atomic_uint32_t pendingDeps = 0;
+        bool enqueued = false;
     };
     
     using RowGraphInternal =
@@ -127,7 +129,8 @@ namespace ultraverse::state::v2 {
         };
         explicit RowGraph(const std::set<std::string> &keyColumns,
                           const RelationshipResolver &resolver,
-                          const std::vector<std::vector<std::string>> &keyColumnGroups = {});
+                          const std::vector<std::vector<std::string>> &keyColumnGroups = {},
+                          const std::unordered_set<std::string> &autoIncrementColumns = {});
         
         ~RowGraph();
         
@@ -158,10 +161,25 @@ namespace ultraverse::state::v2 {
         bool isFinalized();
        
         /**
-         * @brief workerId가 처리할 수 있는 노드를 찾는다.
+         * @brief workerId가 처리할 수 있는 노드를 O(1) Ready Queue에서 찾는다.
          * @return 노드 ID를 반환한다. 단, 당장 처리할 수 있는 노드가 없으면 nullptr를 반환한다.
          */
         RowGraphId entrypoint(int workerId);
+
+        /**
+         * @brief 처리 가능한 노드가 준비될 때까지 대기 후 O(1)로 반환한다.
+         */
+        RowGraphId waitForEntrypoint(int workerId, const std::atomic_bool &running);
+
+        /**
+         * @brief 노드 실행 완료를 기록하고, 의존이 모두 해소된 후속 노드를 Ready Queue에 넣는다.
+         */
+        void finalizeNode(RowGraphId nodeId);
+
+        /**
+         * @brief waitForEntrypoint() 대기 중인 워커들을 깨운다.
+         */
+        void notifyEntrypointWaiters();
         
         /**
          * @brief 노드 ID로 노드에 액세스한다.
@@ -207,6 +225,8 @@ namespace ultraverse::state::v2 {
         void compositeWorkerLoop(CompositeWorker &worker);
         void processCompositeTask(CompositeWorker &worker, CompositeTask &task);
         void markColumnTaskDone(RowGraphId nodeId);
+        void addEdgeLocked(RowGraphId from, RowGraphId to);
+        void tryEnqueueReady(RowGraphId nodeId, const std::shared_ptr<RowGraphNode> &node);
         void pauseWorkers();
         void resumeWorkers();
         void notifyAllWorkers();
@@ -222,6 +242,10 @@ namespace ultraverse::state::v2 {
         std::vector<bool> _groupIsComposite;
         std::unordered_map<std::string, size_t> _groupIndexByColumn;
         std::unordered_set<std::string> _compositeColumns;
+        std::unordered_set<std::string> _autoIncrementColumns;
+        std::unordered_set<std::string> _autoIncrementTables;
+        std::unordered_map<std::string, RowGraphId> _lastAutoIncrementNode;
+        std::unordered_map<std::string, RWStateHolder> _unkeyedTableHolders;
         
         RowGraphInternal _graph;
         
@@ -243,6 +267,11 @@ namespace ultraverse::state::v2 {
         std::atomic_uint32_t _activeTasks = 0;
         std::atomic_uint32_t _pausedWorkers = 0;
         uint32_t _workerCount = 0;
+
+        std::mutex _readyMutex;
+        std::condition_variable _readyCv;
+        std::deque<std::pair<RowGraphId, std::shared_ptr<RowGraphNode>>> _readyQueue;
+        std::atomic_uint64_t _unfinalizedCount = 0;
         
         RangeComparisonMethod _rangeComparisonMethod;
     };

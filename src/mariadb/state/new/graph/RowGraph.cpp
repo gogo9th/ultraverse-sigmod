@@ -147,12 +147,24 @@ namespace ultraverse::state::v2 {
 
     RowGraph::RowGraph(const std::set<std::string> &keyColumns,
                        const RelationshipResolver &resolver,
-                       const std::vector<std::vector<std::string>> &keyColumnGroups):
+                       const std::vector<std::vector<std::string>> &keyColumnGroups,
+                       const std::unordered_set<std::string> &autoIncrementColumns):
         _logger(createLogger("RowGraph")),
         _resolver(resolver),
         _keyColumns(normalizeKeyColumns(keyColumns)),
         _rangeComparisonMethod(RangeComparisonMethod::EQ_ONLY)
     {
+        for (const auto &column : autoIncrementColumns) {
+            auto normalized = utility::toLower(column);
+            if (normalized.empty()) {
+                continue;
+            }
+            const auto pair = utility::splitTableName(normalized);
+            if (!pair.first.empty()) {
+                _autoIncrementTables.insert(pair.first);
+            }
+            _autoIncrementColumns.insert(std::move(normalized));
+        }
         _keyColumnGroups = normalizeKeyColumnGroups(keyColumns, keyColumnGroups);
         _keyColumns.clear();
         for (const auto &group : _keyColumnGroups) {
@@ -278,6 +290,37 @@ namespace ultraverse::state::v2 {
     }
     
     RowGraphId RowGraph::addNode(std::shared_ptr<Transaction> transaction, bool hold) {
+        std::set<std::string> autoIncrementTablesWritten;
+        if (!_autoIncrementColumns.empty() && transaction != nullptr) {
+            auto recordAutoIncrementWrite = [&](const std::string &columnExpr) {
+                if (columnExpr.empty()) {
+                    return;
+                }
+                const auto normalized = utility::toLower(columnExpr);
+                const auto pair = utility::splitTableName(normalized);
+                if (pair.first.empty()) {
+                    return;
+                }
+                if (_autoIncrementColumns.find(normalized) != _autoIncrementColumns.end() ||
+                    (pair.second == "*" && _autoIncrementTables.find(pair.first) != _autoIncrementTables.end())) {
+                    autoIncrementTablesWritten.insert(pair.first);
+                }
+            };
+
+            for (auto it = transaction->writeSet_begin(); it != transaction->writeSet_end(); ++it) {
+                const auto &item = *it;
+                recordAutoIncrementWrite(item.name);
+            }
+            for (const auto &query : transaction->queries()) {
+                if (query == nullptr) {
+                    continue;
+                }
+                for (const auto &column : query->writeColumns()) {
+                    recordAutoIncrementWrite(column);
+                }
+            }
+        }
+
         auto node = std::make_shared<RowGraphNode>();
         std::atomic_store(&node->transaction, std::move(transaction));
         node->hold = hold;
@@ -286,6 +329,15 @@ namespace ultraverse::state::v2 {
         {
             WriteLock _lock(_graphMutex);
             id = boost::add_vertex(node, _graph);
+            _unfinalizedCount.fetch_add(1, std::memory_order_acq_rel);
+
+            for (const auto &tableName : autoIncrementTablesWritten) {
+                auto prevIt = _lastAutoIncrementNode.find(tableName);
+                if (prevIt != _lastAutoIncrementNode.end() && prevIt->second != nullptr && prevIt->second != id) {
+                    addEdgeLocked(prevIt->second, id);
+                }
+                _lastAutoIncrementNode[tableName] = id;
+            }
         }
         
         std::unordered_map<std::string, ColumnTask> tasksByColumn;
@@ -303,6 +355,7 @@ namespace ultraverse::state::v2 {
         const auto transactionPtr = std::atomic_load(&node->transaction);
         if (!transactionPtr) {
             node->ready = true;
+            tryEnqueueReady(id, node);
             return id;
         }
 
@@ -441,13 +494,26 @@ namespace ultraverse::state::v2 {
             }
         };
 
+        std::set<std::string> unkeyedReadTables;
+        std::set<std::string> unkeyedWriteTables;
+        std::unordered_set<std::string> tablesWithResolvedReadKey;
+        std::unordered_set<std::string> tablesWithResolvedWriteKey;
+        std::unordered_map<std::string, std::vector<StateItem>> resolvedReadItemsByTable;
+        std::vector<std::string> unresolvedReadNames;
+        std::vector<std::string> unresolvedWriteNames;
+
         for (auto it = transactionPtr->readSet_begin(); it != transactionPtr->readSet_end(); ++it) {
             const auto &item = *it;
             auto resolved = resolveKeyItem(item);
             if (resolved.has_value()) {
+                const auto origTable = utility::splitTableName(utility::toLower(item.name)).first;
+                if (!origTable.empty()) {
+                    tablesWithResolvedReadKey.insert(origTable);
+                    resolvedReadItemsByTable[origTable].push_back(*resolved);
+                }
                 addResolvedItem(std::move(*resolved), false);
             } else {
-                markTableTouched(item.name, false);
+                unresolvedReadNames.push_back(item.name);
             }
         }
 
@@ -455,9 +521,98 @@ namespace ultraverse::state::v2 {
             const auto &item = *it;
             auto resolved = resolveKeyItem(item);
             if (resolved.has_value()) {
+                const auto origTable = utility::splitTableName(utility::toLower(item.name)).first;
+                if (!origTable.empty()) {
+                    tablesWithResolvedWriteKey.insert(origTable);
+                }
                 addResolvedItem(std::move(*resolved), true);
             } else {
-                markTableTouched(item.name, true);
+                unresolvedWriteNames.push_back(item.name);
+            }
+        }
+
+        // Also include query->writeColumns() so UPDATE/DELETE statements that only mutate non-key columns
+        // (e.g. UPDATE coupons SET disc_amount = 50 WHERE coupon_upc = X, where writeSet is empty)
+        // still promote their WHERE key items to write keys and emit W->R / W->W edges.
+        for (const auto &query : transactionPtr->queries()) {
+            if (query == nullptr || (query->flags() & Query::FLAG_IS_DDL)) {
+                continue;
+            }
+            for (const auto &colExpr : query->writeColumns()) {
+                unresolvedWriteNames.push_back(colExpr);
+            }
+        }
+
+        // If a transaction writes non-key columns of a table (e.g. UPDATE basket_line SET ... WHERE basket_id = B),
+        // promote the resolved key items from that table's readSet into write items so the table is tracked by key
+        // rather than falling back to a global write wildcard.
+        for (const auto &colExpr : unresolvedWriteNames) {
+            const auto origTable = utility::splitTableName(utility::toLower(colExpr)).first;
+            if (origTable.empty() || tablesWithResolvedWriteKey.find(origTable) != tablesWithResolvedWriteKey.end()) {
+                continue;
+            }
+            auto readIt = resolvedReadItemsByTable.find(origTable);
+            if (readIt != resolvedReadItemsByTable.end() && !readIt->second.empty()) {
+                tablesWithResolvedWriteKey.insert(origTable);
+                for (const auto &resolvedKey : readIt->second) {
+                    addResolvedItem(resolvedKey, true);
+                }
+            }
+        }
+
+        for (const auto &colExpr : unresolvedReadNames) {
+            const auto tablePair = utility::splitTableName(utility::toLower(colExpr));
+            if (!tablePair.first.empty() &&
+                tablesWithResolvedReadKey.find(tablePair.first) != tablesWithResolvedReadKey.end()) {
+                continue;
+            }
+            if (tablePair.first.empty()) {
+                globalReadWildcard = true;
+            } else if (_keyColumnsByTable.find(tablePair.first) != _keyColumnsByTable.end()) {
+                tablesTouchedRead.insert(tablePair.first);
+            } else {
+                // Track unkeyed table reads per table instead of forcing a global wildcard across unrelated keyed tables.
+                unkeyedReadTables.insert(tablePair.first);
+            }
+        }
+
+        for (const auto &colExpr : unresolvedWriteNames) {
+            const auto tablePair = utility::splitTableName(utility::toLower(colExpr));
+            if (!tablePair.first.empty() &&
+                tablesWithResolvedWriteKey.find(tablePair.first) != tablesWithResolvedWriteKey.end()) {
+                continue;
+            }
+            if (tablePair.first.empty()) {
+                globalWriteWildcard = true;
+            } else if (_keyColumnsByTable.find(tablePair.first) != _keyColumnsByTable.end()) {
+                tablesTouchedWrite.insert(tablePair.first);
+            } else {
+                unkeyedWriteTables.insert(tablePair.first);
+                globalWriteWildcard = true;
+            }
+        }
+
+        if (!unkeyedReadTables.empty() || !unkeyedWriteTables.empty()) {
+            const auto gid = transactionPtr->gid();
+            WriteLock _lock(_graphMutex);
+            for (const auto &tableName : unkeyedReadTables) {
+                auto &holder = _unkeyedTableHolders[tableName];
+                if (holder.write != nullptr && holder.write != id) {
+                    addEdgeLocked(holder.write, id);
+                }
+                holder.read = id;
+                holder.readGid = gid;
+            }
+            for (const auto &tableName : unkeyedWriteTables) {
+                auto &holder = _unkeyedTableHolders[tableName];
+                if (holder.read != nullptr && holder.read != id) {
+                    addEdgeLocked(holder.read, id);
+                }
+                if (holder.write != nullptr && holder.write != id) {
+                    addEdgeLocked(holder.write, id);
+                }
+                holder.write = id;
+                holder.writeGid = gid;
             }
         }
 
@@ -634,7 +789,8 @@ namespace ultraverse::state::v2 {
         const auto totalTasks = static_cast<uint32_t>(tasksByColumn.size() + compositeTasks.size());
         node->pendingColumns = totalTasks;
         if (totalTasks == 0) {
-            node->ready = true;
+            node->ready.store(true, std::memory_order_release);
+            tryEnqueueReady(id, node);
             return id;
         }
 
@@ -698,48 +854,117 @@ namespace ultraverse::state::v2 {
     }
     
     bool RowGraph::isFinalized() {
-        ConcurrentReadLock _lock(_graphMutex);
-        auto pair = boost::vertices(_graph);
-        
-        return std::all_of(std::execution::unseq, pair.first, pair.second, [this](auto id) {
-            return (bool) _graph[id]->finalized;
-        });
+        return _unfinalizedCount.load(std::memory_order_acquire) == 0;
+    }
+
+    void RowGraph::addEdgeLocked(RowGraphId from, RowGraphId to) {
+        if (from == nullptr || to == nullptr || from == to) {
+            return;
+        }
+        auto res = boost::add_edge(from, to, _graph);
+        if (res.second) {
+            auto &srcNode = _graph[from];
+            auto &dstNode = _graph[to];
+            if (srcNode != nullptr && dstNode != nullptr &&
+                !srcNode->finalized.load(std::memory_order_acquire)) {
+                dstNode->pendingDeps.fetch_add(1, std::memory_order_acq_rel);
+            }
+        }
+    }
+
+    void RowGraph::tryEnqueueReady(RowGraphId nodeId, const std::shared_ptr<RowGraphNode> &node) {
+        if (node == nullptr) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(_readyMutex);
+        if (node->enqueued ||
+            !node->ready.load(std::memory_order_acquire) ||
+            node->hold.load(std::memory_order_acquire) ||
+            node->finalized.load(std::memory_order_acquire) ||
+            node->processedBy.load(std::memory_order_acquire) != -1 ||
+            node->pendingDeps.load(std::memory_order_acquire) != 0) {
+            return;
+        }
+        node->enqueued = true;
+        _readyQueue.emplace_back(nodeId, node);
+        _readyCv.notify_one();
     }
     
     RowGraphId RowGraph::entrypoint(int workerId) {
-        ConcurrentReadLock _lock(_graphMutex);
-        
-        auto itBeg = boost::vertices(_graph).first;
-        const auto itEnd = boost::vertices(_graph).second;
-        
-        auto it = std::find_if(std::execution::par, itBeg, itEnd, [this, workerId](auto id) {
-            auto &node = _graph[id];
+        std::lock_guard<std::mutex> lock(_readyMutex);
+        while (!_readyQueue.empty()) {
+            auto entry = std::move(_readyQueue.front());
+            _readyQueue.pop_front();
             int expected = -1;
-            
-            if (!node->ready || node->hold || node->finalized || node->processedBy != -1) {
-                return false;
+            if (entry.second != nullptr &&
+                !entry.second->finalized.load(std::memory_order_acquire) &&
+                entry.second->processedBy.compare_exchange_strong(expected, workerId)) {
+                return entry.first;
             }
-            
-            auto pair = boost::in_edges(id, _graph);
-            auto it2Beg = pair.first;
-            const auto it2End = pair.second;
-            
-            bool result = std::all_of(it2Beg, it2End, [this](const auto &edge) {
-                auto source = boost::source(edge, _graph);
-                auto &_node = _graph[source];
-                
-                return (bool) _node->finalized;
-            });
-            
-            return result && node->processedBy.compare_exchange_strong(expected, workerId);
-        });
-        
-        if (it != itEnd) {
-            auto id = *it;
-            return id;
-        } else {
-            return nullptr;
         }
+        return nullptr;
+    }
+
+    RowGraphId RowGraph::waitForEntrypoint(int workerId, const std::atomic_bool &running) {
+        std::unique_lock<std::mutex> lock(_readyMutex);
+        while (running.load(std::memory_order_acquire)) {
+            while (!_readyQueue.empty()) {
+                auto entry = std::move(_readyQueue.front());
+                _readyQueue.pop_front();
+                int expected = -1;
+                if (entry.second != nullptr &&
+                    !entry.second->finalized.load(std::memory_order_acquire) &&
+                    entry.second->processedBy.compare_exchange_strong(expected, workerId)) {
+                    return entry.first;
+                }
+            }
+            _readyCv.wait_for(lock, std::chrono::milliseconds(5), [&]() {
+                return !_readyQueue.empty() || !running.load(std::memory_order_acquire);
+            });
+        }
+        return nullptr;
+    }
+
+    void RowGraph::finalizeNode(RowGraphId nodeId) {
+        if (nodeId == nullptr) {
+            return;
+        }
+
+        std::vector<std::pair<RowGraphId, std::shared_ptr<RowGraphNode>>> newlyReady;
+        {
+            ConcurrentReadLock _lock(_graphMutex);
+            auto node = _graph[nodeId];
+            if (node == nullptr) {
+                return;
+            }
+
+            bool expected = false;
+            if (!node->finalized.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+                return;
+            }
+
+            std::atomic_store(&node->transaction, std::shared_ptr<Transaction>{});
+            _unfinalizedCount.fetch_sub(1, std::memory_order_acq_rel);
+
+            auto pair = boost::out_edges(nodeId, _graph);
+            for (auto it = pair.first; it != pair.second; ++it) {
+                auto targetId = boost::target(*it, _graph);
+                auto &targetNode = _graph[targetId];
+                if (targetNode != nullptr) {
+                    if (targetNode->pendingDeps.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                        newlyReady.emplace_back(targetId, targetNode);
+                    }
+                }
+            }
+        }
+
+        for (const auto &entry : newlyReady) {
+            tryEnqueueReady(entry.first, entry.second);
+        }
+    }
+
+    void RowGraph::notifyEntrypointWaiters() {
+        _readyCv.notify_all();
     }
     
     std::shared_ptr<RowGraphNode> RowGraph::nodeFor(RowGraphId nodeId) {
@@ -752,7 +977,7 @@ namespace ultraverse::state::v2 {
             return;
         }
         WriteLock lock(_graphMutex);
-        boost::add_edge(from, to, _graph);
+        addEdgeLocked(from, to);
     }
 
     void RowGraph::releaseNode(RowGraphId nodeId) {
@@ -760,7 +985,8 @@ namespace ultraverse::state::v2 {
         if (node == nullptr) {
             return;
         }
-        node->hold = false;
+        node->hold.store(false, std::memory_order_release);
+        tryEnqueueReady(nodeId, node);
     }
     
     void RowGraph::pauseWorkers() {
@@ -862,6 +1088,31 @@ namespace ultraverse::state::v2 {
                 }
                 
                 boost::remove_vertex(id, _graph);
+            }
+
+            for (auto it = _lastAutoIncrementNode.begin(); it != _lastAutoIncrementNode.end(); ) {
+                if (toRemove.find(it->second) != toRemove.end()) {
+                    it = _lastAutoIncrementNode.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+
+            for (auto it = _unkeyedTableHolders.begin(); it != _unkeyedTableHolders.end(); ) {
+                auto &holder = it->second;
+                if (toRemove.find(holder.read) != toRemove.end()) {
+                    holder.read = nullptr;
+                    holder.readGid = 0;
+                }
+                if (toRemove.find(holder.write) != toRemove.end()) {
+                    holder.write = nullptr;
+                    holder.writeGid = 0;
+                }
+                if (holder.read == nullptr && holder.write == nullptr) {
+                    it = _unkeyedTableHolders.erase(it);
+                } else {
+                    ++it;
+                }
             }
             
             
@@ -1126,7 +1377,7 @@ namespace ultraverse::state::v2 {
             if (source == nullptr || source == task.nodeId) {
                 return;
             }
-            if (sourceGid != 0 && sourceGid <= gid) {
+            if (sourceGid <= gid) {
                 edgeSources.insert(source);
             }
         };
@@ -1246,7 +1497,7 @@ namespace ultraverse::state::v2 {
         if (!edgeSources.empty()) {
             WriteLock lock(_graphMutex);
             for (auto source : edgeSources) {
-                boost::add_edge(source, task.nodeId, _graph);
+                addEdgeLocked(source, task.nodeId);
             }
         }
     }
@@ -1270,7 +1521,7 @@ namespace ultraverse::state::v2 {
             if (source == nullptr || source == task.nodeId) {
                 return;
             }
-            if (sourceGid != 0 && sourceGid <= gid) {
+            if (sourceGid <= gid) {
                 edgeSources.insert(source);
             }
         };
@@ -1406,7 +1657,7 @@ namespace ultraverse::state::v2 {
         if (!edgeSources.empty()) {
             WriteLock lock(_graphMutex);
             for (auto source : edgeSources) {
-                boost::add_edge(source, task.nodeId, _graph);
+                addEdgeLocked(source, task.nodeId);
             }
         }
     }
@@ -1417,9 +1668,10 @@ namespace ultraverse::state::v2 {
             return;
         }
         
-        auto remaining = node->pendingColumns.fetch_sub(1);
+        auto remaining = node->pendingColumns.fetch_sub(1, std::memory_order_acq_rel);
         if (remaining == 1) {
-            node->ready = true;
+            node->ready.store(true, std::memory_order_release);
+            tryEnqueueReady(nodeId, node);
         }
     }
 

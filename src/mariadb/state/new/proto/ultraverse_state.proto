@@ -168,3 +168,26 @@ message StateChangeReplayPlan {
   repeated uint64 rollback_gids = 3;
   repeated string replace_queries = 4;
 }
+
+message PrepareCommonKeyRange {
+  uint32 column_id = 1;
+  StateRange range = 2;
+}
+
+message PrepareCommonTxn {
+  uint64 gid = 1;
+  uint64 timestamp = 2;
+  uint32 query_count = 3;
+  bool has_key_columns = 4;
+  repeated uint32 read_col_ids = 5;
+  repeated uint32 write_col_ids = 6;
+  repeated PrepareCommonKeyRange read_key_ranges = 7;
+  repeated PrepareCommonKeyRange mutated_key_ranges = 8;
+}
+
+message PrepareCommonSummary {
+  string db_name = 1;
+  repeated string column_dict = 2;
+  repeated string key_column_dict = 3;
+  repeated PrepareCommonTxn txns = 4;
+}

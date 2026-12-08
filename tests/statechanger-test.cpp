@@ -1081,3 +1081,165 @@ TEST_CASE("StateChanger replay-from accepts gid 0", "[statechanger][replay][repl
     const auto lastPreReplay = std::max(positionIndex[0], positionIndex[1]);
     REQUIRE(lastPreReplay < positionIndex[3]);
 }
+
+TEST_CASE("StateChanger prepareCommon + prepareUnique matches monolithic prepare", "[statechanger][prepare]") {
+    auto sharedState = std::make_shared<MockedDBHandle::SharedState>();
+    seedEmptyInfoSchemaResults(sharedState);
+
+    auto tempDir = makeTempDir("prepare_split");
+    auto basePlan = makePlan(2);
+    basePlan.setStateLogPath(tempDir);
+    basePlan.setStateLogName("split_test");
+    basePlan.setKeyColumnGroups({{"items.id"}, {"orders.id"}});
+
+    StateItem item1 = StateItem::EQ("items.id", StateData(static_cast<int64_t>(1)));
+    StateItem item2 = StateItem::EQ("items.id", StateData(static_cast<int64_t>(2)));
+    StateItem order10 = StateItem::EQ("orders.id", StateData(static_cast<int64_t>(10)));
+    StateItem order20 = StateItem::EQ("orders.id", StateData(static_cast<int64_t>(20)));
+    StateItem order99 = StateItem::EQ("orders.id", StateData(static_cast<int64_t>(99)));
+
+    // GID 0: writes item1 (target for scenario A)
+    auto txn0 = makeTransaction(0, basePlan.dbName(), "/*TXN:0*/", {}, {item1});
+    // GID 1: writes order20 (prerequisite for txn3)
+    auto txn1 = makeTransaction(1, basePlan.dbName(), "/*TXN:1*/", {}, {order20});
+    // GID 2: reads item1, writes order10 (hop 1)
+    auto txn2 = makeTransaction(2, basePlan.dbName(), "/*TXN:2*/", {item1}, {order10});
+    // GID 3: reads order10 & order20, writes order10 (hop 2 + prereq order20)
+    auto txn3 = makeTransaction(3, basePlan.dbName(), "/*TXN:3*/", {order10, order20}, {order10});
+    // GID 4: unrelated item2 -> order99 (target for scenario B)
+    auto txn4 = makeTransaction(4, basePlan.dbName(), "/*TXN:4*/", {item2}, {order99});
+    // GID 5: reads order99
+    auto txn5 = makeTransaction(5, basePlan.dbName(), "/*TXN:5*/", {order99}, {});
+
+    std::vector<std::shared_ptr<Transaction>> txns{txn0, txn1, txn2, txn3, txn4, txn5};
+
+    StateCluster cluster(basePlan.keyColumns(), basePlan.keyColumnGroups());
+    ultraverse::state::v2::StateChangeContext context;
+    StateRelationshipResolver resolver(basePlan, context);
+    CachedRelationshipResolver cachedResolver(resolver, 1000);
+    for (const auto &t : txns) {
+        cluster.insert(t, cachedResolver);
+    }
+    cluster.merge();
+
+    auto clusterStore = std::make_unique<MockedStateClusterStore>();
+    clusterStore->save(cluster);
+    const std::string clusterBytes = clusterStore->data();
+
+    auto makeReader = [&]() {
+        auto r = std::make_unique<MockedStateLogReader>();
+        for (size_t i = 0; i < txns.size(); i++) {
+            r->addTransaction(txns[i], static_cast<ultraverse::state::v2::gid_t>(i));
+        }
+        return r;
+    };
+
+    // 1) Run prepareCommon ONCE
+    {
+        MockedDBHandlePool pool(2, sharedState);
+        StateChangerIO io;
+        io.stateLogReader = makeReader();
+        io.clusterStore = std::make_unique<MockedStateClusterStore>(clusterBytes);
+        io.backupLoader = std::make_unique<NoopBackupLoader>();
+        io.closeStandardFds = false;
+
+        StateChanger changer(pool, basePlan, std::move(io));
+        changer.prepareCommon();
+    }
+
+    // 2) Verify prepareUnique matches monolithic prepare across 2 scenarios x 2 modes
+    struct CaseCfg {
+        ultraverse::state::v2::gid_t rollbackGid;
+        bool disableRowPruning;
+        bool transitive;
+    };
+    std::vector<CaseCfg> cases = {
+        {0, false, true},
+        {0, true, false},
+        {4, false, true},
+        {4, true, false},
+    };
+
+    for (const auto &c : cases) {
+        auto planMono = basePlan;
+        planMono.rollbackGids().push_back(c.rollbackGid);
+        planMono.setDisableRowPruning(c.disableRowPruning);
+        planMono.setTransitiveRowSelection(c.transitive);
+
+        auto shared1 = std::make_shared<MockedDBHandle::SharedState>();
+        seedEmptyInfoSchemaResults(shared1);
+        MockedDBHandlePool pool1(2, shared1);
+        StateChangerIO io1;
+        io1.stateLogReader = makeReader();
+        io1.clusterStore = std::make_unique<MockedStateClusterStore>(clusterBytes);
+        io1.backupLoader = std::make_unique<NoopBackupLoader>();
+        io1.closeStandardFds = false;
+        StateChanger changer1(pool1, planMono, std::move(io1));
+        changer1.prepare();
+        const auto planPath = planMono.stateLogPath() + "/" + planMono.stateLogName() + ".ultreplayplan";
+        auto monoReplay = StateChangeReplayPlan::load(planPath);
+
+        auto shared2 = std::make_shared<MockedDBHandle::SharedState>();
+        seedEmptyInfoSchemaResults(shared2);
+        MockedDBHandlePool pool2(2, shared2);
+        StateChangerIO io2;
+        io2.stateLogReader = makeReader();
+        io2.clusterStore = std::make_unique<MockedStateClusterStore>(clusterBytes);
+        io2.backupLoader = std::make_unique<NoopBackupLoader>();
+        io2.closeStandardFds = false;
+        StateChanger changer2(pool2, planMono, std::move(io2));
+        changer2.prepareUnique();
+        auto uniqueReplay = StateChangeReplayPlan::load(planPath);
+
+        REQUIRE(uniqueReplay.gids == monoReplay.gids);
+        REQUIRE(uniqueReplay.rollbackGids == monoReplay.rollbackGids);
+        REQUIRE(uniqueReplay.replaceQueries == monoReplay.replaceQueries);
+    }
+
+    // 3) Verify prepareUniqueAndReplay overlaps backup loading and executes exact replay GIDs
+    {
+        class DelayedBackupLoader final : public ultraverse::state::v2::IBackupLoader {
+        public:
+            std::atomic_bool called{false};
+            void loadBackup(const std::string &, const std::string &) override {
+                called.store(true);
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        };
+
+        auto planCombined = basePlan;
+        planCombined.setDBDumpPath("/tmp/dummy_backup.sql");
+        planCombined.rollbackGids().push_back(0);
+        planCombined.setTransitiveRowSelection(true);
+
+        auto shared3 = std::make_shared<MockedDBHandle::SharedState>();
+        seedEmptyInfoSchemaResults(shared3, 3); // PK, FK, AUTO_INCREMENT
+        MockedDBHandlePool pool3(2, shared3);
+
+        auto delayedLoader = std::make_unique<DelayedBackupLoader>();
+        auto *loaderRaw = delayedLoader.get();
+
+        StateChangerIO io3;
+        io3.stateLogReader = makeReader();
+        io3.clusterStore = std::make_unique<MockedStateClusterStore>(clusterBytes);
+        io3.backupLoader = std::move(delayedLoader);
+        io3.closeStandardFds = false;
+
+        StateChanger changer3(pool3, planCombined, std::move(io3));
+        changer3.prepareUniqueAndReplay();
+
+        REQUIRE(loaderRaw->called.load());
+        const auto planPath = planCombined.stateLogPath() + "/" + planCombined.stateLogName() + ".ultreplayplan";
+        auto savedPlan = StateChangeReplayPlan::load(planPath);
+        REQUIRE(savedPlan.gids == std::vector<ultraverse::state::v2::gid_t>({1, 2, 3}));
+
+        std::vector<std::string> executedQueries;
+        {
+            std::scoped_lock lock(shared3->mutex);
+            executedQueries = shared3->queries;
+        }
+        auto execGids = extractExecutedGids(executedQueries);
+        std::sort(execGids.begin(), execGids.end());
+        REQUIRE(execGids == std::vector<ultraverse::state::v2::gid_t>({1, 2, 3}));
+    }
+}

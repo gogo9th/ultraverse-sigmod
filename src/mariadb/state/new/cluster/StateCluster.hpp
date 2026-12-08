@@ -73,9 +73,15 @@ namespace ultraverse::state::v2 {
             
             PendingClusterMap pendingRead;
             PendingClusterMap pendingWrite;
+            ClusterMap pendingReadPoints;
+            ClusterMap pendingWritePoints;
+            std::vector<const ClusterMap::value_type *> nonPointRead;
+            std::vector<const ClusterMap::value_type *> nonPointWrite;
             
             std::mutex readLock;
             std::mutex writeLock;
+            
+            void rebuildNonPointIndex();
             
             template <typename Archive>
             void serialize(Archive &archive);
@@ -137,16 +143,70 @@ namespace ultraverse::state::v2 {
          * @brief prepend 대상 트랜잭션을 추가한다.
          */
         void addPrependTarget(gid_t gid, const std::shared_ptr<Transaction> &transaction, const RelationshipResolver &resolver);
+
+        /**
+         * @brief 선택된 트랜잭션의 쓰기 키 범위를 추이적 타깃으로 전파한다.
+         * @return 새로운 (컬럼, 범위)가 하나 이상 추가되었으면 true
+         */
+        bool addPropagatedTarget(const std::shared_ptr<Transaction> &transaction, const RelationshipResolver &resolver);
+
+        bool addPropagatedTargetRanges(const std::vector<std::string> &keyColumnDict,
+                                       const std::vector<std::pair<uint32_t, StateRange>> &mutatedRanges,
+                                       const RelationshipResolver &resolver);
+
+        bool addPropagatedTargetRange(const std::string &column,
+                                      const StateRange &range,
+                                      const RelationshipResolver &resolver);
+
+        /**
+         * @brief 선택된 트랜잭션이 읽는 키 범위를 이전에 쓴 선행 트랜잭션 GID를 수집한다.
+         * (intermediateDB 상태 재구성용 선행 쓰기; 타깃/replaceQuery 범위에는 추가하지 않는다.)
+         */
+        std::vector<gid_t> collectPrerequisiteWriters(const std::shared_ptr<Transaction> &transaction,
+                                                      gid_t minGidInclusive,
+                                                      gid_t maxGidExclusive,
+                                                      const RelationshipResolver &resolver) const;
+
+        std::vector<gid_t> collectPrerequisiteWritersFromRanges(
+            const std::vector<std::string> &keyColumnDict,
+            const std::vector<std::pair<uint32_t, StateRange>> &readRanges,
+            gid_t minGidInclusive,
+            gid_t maxGidExclusive) const;
+
+        std::vector<gid_t> getWritersForRange(const std::string &column,
+                                              const StateRange &range,
+                                              gid_t minGidInclusive) const;
+
+        const std::vector<std::vector<std::string>> &resolvedKeyColumnGroups() const {
+            return _resolvedKeyColumnGroups.empty() ? _keyColumnGroups : _resolvedKeyColumnGroups;
+        }
+
+        const std::vector<bool> &resolvedGroupIsComposite() const {
+            return _resolvedKeyColumnGroups.empty() ? _groupIsComposite : _resolvedGroupIsComposite;
+        }
+
+        std::unordered_map<std::string, std::vector<StateRange>> extractReadKeyRanges(
+            Transaction &transaction,
+            const RelationshipResolver &resolver) const;
+
+        std::unordered_map<std::string, std::vector<StateRange>> extractMutatedKeyRanges(
+            Transaction &transaction,
+            const RelationshipResolver &resolver) const;
+
+        void setTransitiveMode(bool enabled) { _transitiveMode = enabled; }
+        bool transitiveMode() const { return _transitiveMode; }
         
         /**
          * @brief 주어진 gid를 가진 트랜잭션이 재실행 대상인지 확인한다.
          */
         bool shouldReplay(gid_t gid);
         
-        std::vector<std::string> generateReplaceQuery(const std::string &targetDB,
-                                                      const std::string &intermediateDB,
-                                                      const RelationshipResolver &resolver,
-                                                      const std::vector<ForeignKey> &foreignKeys);
+        std::vector<std::string> generateReplaceQuery(
+            const std::string &targetDB,
+            const std::string &intermediateDB,
+            const RelationshipResolver &resolver,
+            const std::vector<ForeignKey> &foreignKeys,
+            const std::vector<std::pair<std::string, std::string>> &columnAliases = {});
         
         template <typename Archive>
         void serialize(Archive &archive);
@@ -175,15 +235,19 @@ namespace ultraverse::state::v2 {
         };
 
         struct TargetGidSetRef {
-            const std::unordered_set<gid_t> *read = nullptr;
-            const std::unordered_set<gid_t> *write = nullptr;
+            std::vector<const std::unordered_set<gid_t> *> reads;
+            std::vector<const std::unordered_set<gid_t> *> writes;
 
             bool contains(gid_t gid) const {
-                if (read != nullptr && read->find(gid) != read->end()) {
-                    return true;
+                for (const auto *setPtr : reads) {
+                    if (setPtr != nullptr && setPtr->find(gid) != setPtr->end()) {
+                        return true;
+                    }
                 }
-                if (write != nullptr && write->find(gid) != write->end()) {
-                    return true;
+                for (const auto *setPtr : writes) {
+                    if (setPtr != nullptr && setPtr->find(gid) != setPtr->end()) {
+                        return true;
+                    }
                 }
                 return false;
             }
@@ -204,6 +268,8 @@ namespace ultraverse::state::v2 {
          * rollback / append 대상 트랜잭션의 캐시를 갱신한다.
          */
         void invalidateTargetCache(const RelationshipResolver &resolver);
+
+        void indexTargetRangeLocked(const std::string &column, const StateRange &range, std::optional<StateRange> *matchedReadRange = nullptr, std::optional<StateRange> *matchedWriteRange = nullptr);
 
         void rebuildResolvedKeyColumnGroups(const RelationshipResolver &resolver);
         
@@ -226,8 +292,11 @@ namespace ultraverse::state::v2 {
         
         std::shared_mutex _targetCacheLock;
         std::unordered_map<std::string, std::unordered_map<StateRange, TargetGidSetRef>> _targetCache;
+        std::unordered_map<std::string, std::unordered_set<gid_t>> _targetGidIndex;
         std::unordered_map<gid_t, TargetTransactionCache> _rollbackTargets;
         std::unordered_map<gid_t, TargetTransactionCache> _prependTargets;
+        std::unordered_map<std::string, std::unordered_set<StateRange>> _propagatedWriteRanges;
+        bool _transitiveMode = false;
 
     };
 }
