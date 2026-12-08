@@ -535,7 +535,10 @@ class RetailRunner:
         # 1) Restore checkpoint and execute combined faulty post-checkpoint workload with binlog ON
         self.restore_dump(checkpoint_sql, "shared_restore_ckpt", shared_dir)
         self.query("FLUSH BINARY LOGS")
-        binlog_file = self.query("SHOW BINARY LOG STATUS")[0][0]
+        try:
+            binlog_file = self.query("SHOW BINARY LOG STATUS")[0][0]
+        except Exception:
+            binlog_file = self.query("SHOW MASTER STATUS")[0][0]
         print(f"[shared] executing {len(faulty_post_calls):,} faulty post-checkpoint CALLs (binlog={binlog_file})...", flush=True)
         faulty_exec_wall = self.execute_calls(faulty_post_calls, log_bin=True)
         self.query("FLUSH BINARY LOGS")
@@ -568,7 +571,10 @@ class RetailRunner:
         if not self.keep_tmp:
             (shared_dir / binlog_file).unlink(missing_ok=True)
             try:
-                cur_binlog = self.query("SHOW BINARY LOG STATUS")[0][0]
+                try:
+                    cur_binlog = self.query("SHOW BINARY LOG STATUS")[0][0]
+                except Exception:
+                    cur_binlog = self.query("SHOW MASTER STATUS")[0][0]
                 self.query(f"PURGE BINARY LOGS TO '{cur_binlog}'")
             except Exception:
                 pass

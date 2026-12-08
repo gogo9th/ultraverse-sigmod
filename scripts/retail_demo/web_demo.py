@@ -617,19 +617,26 @@ class DemoBackend:
 
     def _dump_db(self, db_name: str, out_path: Path) -> None:
         env = dict(self.env, MYSQL_PWD=PASSWORD)
-        with out_path.open("wb") as out:
-            res = subprocess.run(
-                [
-                    "mysqldump", "--no-defaults", "--protocol=SOCKET", "-uroot", f"--socket={self.socket_path}",
-                    "--routines", "--skip-comments", "--set-gtid-purged=OFF",
-                    "--no-tablespaces", db_name,
-                ],
-                env=env,
-                stdout=out,
-                stderr=subprocess.PIPE,
-            )
+        tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
+        try:
+            with tmp_path.open("wb") as out:
+                res = subprocess.run(
+                    [
+                        "mysqldump", "--no-defaults", "--protocol=SOCKET", "-uroot", f"--socket={self.socket_path}",
+                        "--routines", "--skip-comments", "--set-gtid-purged=OFF",
+                        "--no-tablespaces", db_name,
+                    ],
+                    env=env,
+                    stdout=out,
+                    stderr=subprocess.PIPE,
+                )
             if res.returncode != 0:
+                tmp_path.unlink(missing_ok=True)
                 raise RuntimeError(f"mysqldump failed: {res.stderr.decode('utf-8', errors='replace')[-1000:]}")
+            os.replace(tmp_path, out_path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
     def _write_ultraverse_config(
         self,
@@ -696,14 +703,35 @@ class DemoBackend:
     # ------------------------------------------------------------------
     # DB Creation Pipeline
     # ------------------------------------------------------------------
+    def _detect_resume_stage(self) -> tuple[int, dict[str, str]] | None:
+        """Detect the farthest completed milestone that can be resumed after an interruption."""
+        def non_empty(name: str, min_bytes: int = 1) -> bool:
+            p = self.state_dir / name
+            return p.is_file() and p.stat().st_size >= min_bytes
+
+        if non_empty("latest.sql", 10_000) and non_empty("retail.ultstatelog", 1):
+            if non_empty("retail.ultcluster", 1) and non_empty("retail.ultindex", 1):
+                return 72, bi("Stage 7/7 (prepare-common)", "ステージ 7/7 (prepare-common)")
+            return 71, bi("Stage 7/7 (make_cluster & prepare-common)", "ステージ 7/7 (make_cluster・prepare-common)")
+        if non_empty("checkpoint.sql", 10_000):
+            return 5, bi("Stage 5/7 (from checkpoint.sql)", "ステージ 5/7 (checkpoint.sql から再開)")
+        return None
+
     def get_db_status(self) -> dict[str, Any]:
         with self.lock:
             st = dict(self.db_status)
             if st["state"] == "creating" and st["started_at"] > 0:
                 st["elapsed_sec"] = round(time.monotonic() - st["started_at"], 1)
+            if st["state"] in ("not_created", "error"):
+                res_info = self._detect_resume_stage()
+                st["can_resume"] = res_info is not None
+                st["resume_label"] = res_info[1] if res_info is not None else None
+            else:
+                st["can_resume"] = False
+                st["resume_label"] = None
             return st
 
-    def start_create_db(self) -> tuple[bool, dict[str, str]]:
+    def start_create_db(self, resume: bool = False) -> tuple[bool, dict[str, str]]:
         with self.lock:
             if self.db_status["state"] == "creating":
                 return False, bi("DB creation is already in progress.", "DB作成はすでに実行中です。")
@@ -712,7 +740,21 @@ class DemoBackend:
                     f"Scenario {self.active_whatif_scenario} is currently running. Please cancel it or wait for completion.",
                     f"現在 {self.active_whatif_scenario} の処理が実行中です。キャンセルするか完了をお待ちください。",
                 )
-            # Clear any loaded what-if checkpoints before recreating DB
+
+            resume_from = 1
+            resume_label: dict[str, str] | None = None
+            if resume:
+                if self.db_status["state"] == "ready":
+                    return False, bi("Database is already ready.", "データベースはすでに準備完了しています。")
+                detected = self._detect_resume_stage()
+                if detected is None:
+                    return False, bi(
+                        "No resumable intermediate checkpoint found. Please click 'Create DB'.",
+                        "再開可能な中間チェックポイントが見つかりません。「DB作成」を押してください。",
+                    )
+                resume_from, resume_label = detected
+
+            # Clear any loaded what-if checkpoints before creating/resuming DB
             for sc_state in self.whatif_states.values():
                 if sc_state.ckpt_db:
                     self._drop_db_quiet(sc_state.ckpt_db)
@@ -723,27 +765,48 @@ class DemoBackend:
                 sc_state.result_seq += 1
                 sc_state.message = ""
 
+            if resume and resume_label is not None:
+                init_stage = bi(f"Resuming ({resume_label['en']})", f"再開中 ({resume_label['ja']})")
+                init_detail = bi(
+                    f"Resuming interrupted DB creation from {resume_label['en']}...",
+                    f"中断された DB 作成を {resume_label['ja']} から再開しています...",
+                )
+                init_log = bi(
+                    f"[Resume] Resuming DB creation from {resume_label['en']}.",
+                    f"[再開] DB 作成を {resume_label['ja']} から再開します。",
+                )
+                init_pct = 40.0 if resume_from == 5 else (82.0 if resume_from == 71 else 90.0)
+                init_idx = 5 if resume_from == 5 else 7
+            else:
+                init_stage = bi("Initializing", "初期化中")
+                init_detail = bi("Cleaning previous artifacts and initializing database...", "既存ファイルを整理し、DB初期化を準備しています...")
+                init_log = bi(
+                    "[Start] Starting DB creation and Ultraverse pre-analysis pipeline.",
+                    "[開始] DB作成および Ultraverse 事前分析パイプラインを開始します。",
+                )
+                init_pct = 1.0
+                init_idx = 1
+
             self.db_status.update({
                 "state": "creating",
-                "stage_index": 1,
+                "stage_index": init_idx,
                 "stage_total": 7,
-                "stage_name": bi("Initializing", "初期化中"),
-                "stage_detail": bi("Cleaning previous artifacts and initializing database...", "既存ファイルを整理し、DB初期化を準備しています..."),
+                "stage_name": init_stage,
+                "stage_detail": init_detail,
                 "stage_current": 0,
                 "stage_target": 0,
-                "percent": 1.0,
+                "percent": init_pct,
                 "elapsed_sec": 0.0,
                 "started_at": time.monotonic(),
                 "error": None,
                 "table_counts": {},
-                "logs": [bi(
-                    "[Start] Starting DB creation and Ultraverse pre-analysis pipeline.",
-                    "[開始] DB作成および Ultraverse 事前分析パイプラインを開始します。",
-                )],
+                "logs": [init_log],
             })
 
-        t = threading.Thread(target=self._run_create_db_worker, daemon=True)
+        t = threading.Thread(target=self._run_create_db_worker, args=(resume_from,), daemon=True)
         t.start()
+        if resume:
+            return True, bi("Resumed DB creation.", "DB作成を再開しました。")
         return True, bi("Started DB creation.", "DB作成を開始しました。")
 
     def _update_db_progress(
@@ -767,254 +830,371 @@ class DemoBackend:
             if log:
                 self.db_status["logs"] = (self.db_status["logs"] + [log])[-40:]
 
-    def _run_create_db_worker(self) -> None:
+    @staticmethod
+    def _current_binlog_file(cursor: Any) -> str:
+        # MySQL 8.4+ uses SHOW BINARY LOG STATUS; MySQL 8.0 uses SHOW MASTER STATUS.
+        for stmt in ("SHOW BINARY LOG STATUS", "SHOW MASTER STATUS"):
+            try:
+                cursor.execute(stmt)
+                row = cursor.fetchone()
+                if row:
+                    return str(row[0])
+            except pymysql.Error:
+                continue
+        raise RuntimeError("Failed to query active binary log filename (SHOW BINARY LOG STATUS / SHOW MASTER STATUS).")
+
+    def _run_create_db_worker(self, resume_from: int = 1) -> None:
         t_all = time.monotonic()
         timings: dict[str, float] = {}
+        pre_calls = self.scenarios_list[0].pre_calls
+        post_calls = self.scenarios_list[0].faulty_post_calls
         try:
-            # Remove old artifacts cleanly
-            for fname in (
-                "meta.json", "checkpoint.sql", "latest.sql", "workload.index",
-                "retail.ultstatelog", "retail.ultindex", "retail.ultcluster",
-                "retail.ultcolumns", "retail.ulttables", "retail.ultprepcommon",
-                "retail.ultreplayplan", "retail.ultchkpoint",
-            ):
+            # Clean only artifacts strictly downstream of resume_from
+            if resume_from == 1:
+                to_clean = (
+                    "meta.json", "checkpoint.sql", "latest.sql", "workload.index",
+                    "retail.ultstatelog", "retail.ultindex", "retail.ultcluster",
+                    "retail.ultcolumns", "retail.ulttables", "retail.ultprepcommon",
+                    "retail.ultreplayplan", "retail.ultchkpoint",
+                )
+                for old_bin in self.state_dir.glob("server-binlog.*"):
+                    old_bin.unlink(missing_ok=True)
+            elif resume_from == 5:
+                to_clean = (
+                    "meta.json", "latest.sql", "workload.index",
+                    "retail.ultstatelog", "retail.ultindex", "retail.ultcluster",
+                    "retail.ultcolumns", "retail.ulttables", "retail.ultprepcommon",
+                    "retail.ultreplayplan", "retail.ultchkpoint",
+                )
+                for old_bin in self.state_dir.glob("server-binlog.*"):
+                    old_bin.unlink(missing_ok=True)
+            elif resume_from == 71:
+                to_clean = (
+                    "meta.json", "retail.ultindex", "retail.ultcluster",
+                    "retail.ultcolumns", "retail.ulttables", "retail.ultprepcommon",
+                    "retail.ultreplayplan",
+                )
+            else:
+                to_clean = ("meta.json", "retail.ultprepcommon", "retail.ultreplayplan")
+
+            for fname in to_clean:
                 (self.state_dir / fname).unlink(missing_ok=True)
-            for old_bin in self.state_dir.glob("server-binlog.*"):
-                old_bin.unlink(missing_ok=True)
 
-            # Stage 1: Schema & procpatcher
-            self._update_db_progress(
-                stage_index=1,
-                stage_name=bi("1/7 Creating Schema & Patching Procedures (procpatcher)", "1/7 スキーマ作成およびストアドプロシージャパッチ (procpatcher)"),
-                stage_detail=bi("Creating tables and applying BLACKHOLE hint patches...", "テーブルスキーマ作成および BLACKHOLE ヒントパッチを適用中..."),
-                percent=3.0,
-                log=bi("[1/7] Creating schema and running procpatcher...", "[1/7] スキーマ作成および procpatcher を実行中..."),
-            )
-            t0 = time.monotonic()
-            with self._connect() as conn:
-                with conn.cursor() as c:
-                    c.execute("SET sql_log_bin=0")
-                    c.execute(f"DROP DATABASE IF EXISTS `{DB_NAME}`")
-                    c.execute(f"CREATE DATABASE `{DB_NAME}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
-            self._mysql_exec("SET sql_log_bin=0;\n" + (HERE / "schema.sql").read_text(encoding="utf-8"), db=DB_NAME)
+            if resume_from <= 1:
+                # Stage 1: Schema & procpatcher
+                self._update_db_progress(
+                    stage_index=1,
+                    stage_name=bi("1/7 Creating Schema & Patching Procedures (procpatcher)", "1/7 スキーマ作成およびストアドプロシージャパッチ (procpatcher)"),
+                    stage_detail=bi("Creating tables and applying BLACKHOLE hint patches...", "テーブルスキーマ作成および BLACKHOLE ヒントパッチを適用中..."),
+                    percent=3.0,
+                    log=bi("[1/7] Creating schema and running procpatcher...", "[1/7] スキーマ作成および procpatcher を実行中..."),
+                )
+                t0 = time.monotonic()
+                with self._connect() as conn:
+                    with conn.cursor() as c:
+                        c.execute("SET sql_log_bin=0")
+                        c.execute(f"DROP DATABASE IF EXISTS `{DB_NAME}`")
+                        c.execute(f"CREATE DATABASE `{DB_NAME}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
+                self._mysql_exec("SET sql_log_bin=0;\n" + (HERE / "schema.sql").read_text(encoding="utf-8"), db=DB_NAME)
 
-            extract_procdefs(HERE / "procedures.sql", self.state_dir / "procdef")
-            patch_dir = self.state_dir / "procpatcher_out"
-            patch_dir.mkdir(parents=True, exist_ok=True)
-            patched_sql = patch_dir / "procedures.patched.sql"
-            helper_sql = patch_dir / "__ultraverse__helper.sql"
-            procpatcher_bin = ROOT / "procpatcher/procpatcher"
-            procpatcher_cmd = (
-                [str(procpatcher_bin), str(HERE / "procedures.sql"), str(patched_sql)]
-                if procpatcher_bin.is_file() and os.access(procpatcher_bin, os.X_OK)
-                else ["go", "run", ".", str(HERE / "procedures.sql"), str(patched_sql)]
-            )
-            res = subprocess.run(
-                procpatcher_cmd,
-                cwd=str(ROOT / "procpatcher"),
-                env=self.env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-            )
-            if res.returncode != 0 or not helper_sql.exists():
-                raise RuntimeError(f"procpatcher failed:\n{res.stdout[-1200:]}")
-            self._mysql_exec(
-                "SET sql_log_bin=0;\n" + helper_sql.read_text(encoding="utf-8") + "\n" + patched_sql.read_text(encoding="utf-8"),
-                db=DB_NAME,
-            )
-            timings["schema_and_procs"] = round(time.monotonic() - t0, 2)
+                extract_procdefs(HERE / "procedures.sql", self.state_dir / "procdef")
+                patch_dir = self.state_dir / "procpatcher_out"
+                patch_dir.mkdir(parents=True, exist_ok=True)
+                patched_sql = patch_dir / "procedures.patched.sql"
+                helper_sql = patch_dir / "__ultraverse__helper.sql"
+                procpatcher_bin = ROOT / "procpatcher/procpatcher"
+                procpatcher_cmd = (
+                    [str(procpatcher_bin), str(HERE / "procedures.sql"), str(patched_sql)]
+                    if procpatcher_bin.is_file() and os.access(procpatcher_bin, os.X_OK)
+                    else ["go", "run", ".", str(HERE / "procedures.sql"), str(patched_sql)]
+                )
+                res = subprocess.run(
+                    procpatcher_cmd,
+                    cwd=str(ROOT / "procpatcher"),
+                    env=self.env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
+                if res.returncode != 0 or not helper_sql.exists():
+                    raise RuntimeError(f"procpatcher failed:\n{res.stdout[-1200:]}")
+                self._mysql_exec(
+                    "SET sql_log_bin=0;\n" + helper_sql.read_text(encoding="utf-8") + "\n" + patched_sql.read_text(encoding="utf-8"),
+                    db=DB_NAME,
+                )
+                timings["schema_and_procs"] = round(time.monotonic() - t0, 2)
 
-            # Stage 2: Load static tables from DuckDB
-            self._update_db_progress(
-                stage_index=2,
-                stage_name=bi("2/7 Loading Static Input Tables (DuckDB → MySQL)", "2/7 静的入力テーブルのロード (DuckDB → MySQL)"),
-                stage_detail=bi("Loading products, bg_price, coupons, basket_input, coupon_presented...", "products, bg_price, coupons, basket_input, coupon_presented をロード中..."),
-                percent=8.0,
-                log=bi("[2/7] Loading source input tables from DuckDB into MySQL...", "[2/7] DuckDB の元入力テーブルを MySQL にロード中..."),
-            )
-            t0 = time.monotonic()
-            con = duckdb.connect(str(self.data_dir / "retail_dataset.duckdb"), read_only=True)
-            static_tables = [
-                ("products", "product_id,manufacturer_id,department,product_category,is_food"),
-                ("bg_price", "product_id,ym,unit_price,tax_rate"),
-                ("coupons", "coupon_upc,product_id,campaign_id,manufacturer_id,disc_amount"),
-                ("basket_input", "basket_id,line_no,household_id,store_id,sale_date,ym,product_id,quantity"),
-                ("coupon_presented", "basket_id,coupon_upc,household_id,is_tier"),
-            ]
-            with self._connect(db=DB_NAME) as conn:
-                with conn.cursor() as c:
-                    c.execute("SET sql_log_bin=0")
-                    for idx, (tbl, cols) in enumerate(static_tables, 1):
-                        rows = con.execute(f"SELECT {cols} FROM {tbl}").fetchall()
-                        if rows:
-                            placeholders = ",".join(["%s"] * len(rows[0]))
-                            sql = f"INSERT INTO {tbl} ({cols}) VALUES ({placeholders})"
-                            for i in range(0, len(rows), 5000):
-                                c.executemany(sql, rows[i : i + 5000])
-                        self._update_db_progress(
-                            stage_index=2,
-                            stage_name=bi("2/7 Loading Static Input Tables (DuckDB → MySQL)", "2/7 静的入力テーブルのロード (DuckDB → MySQL)"),
-                            stage_detail=bi(
-                                f"Loaded {tbl} ({len(rows):,} rows) — {idx}/{len(static_tables)}",
-                                f"{tbl} ロード完了 ({len(rows):,} 行) — {idx}/{len(static_tables)}",
-                            ),
-                            percent=8.0 + (idx / len(static_tables)) * 6.0,
-                            stage_current=idx,
-                            stage_target=len(static_tables),
-                        )
-            con.close()
-            timings["static_load"] = round(time.monotonic() - t0, 2)
+                # Stage 2: Load static tables from DuckDB
+                self._update_db_progress(
+                    stage_index=2,
+                    stage_name=bi("2/7 Loading Static Input Tables (DuckDB → MySQL)", "2/7 静的入力テーブルのロード (DuckDB → MySQL)"),
+                    stage_detail=bi("Loading products, bg_price, coupons, basket_input, coupon_presented...", "products, bg_price, coupons, basket_input, coupon_presented をロード中..."),
+                    percent=8.0,
+                    log=bi("[2/7] Loading source input tables from DuckDB into MySQL...", "[2/7] DuckDB の元入力テーブルを MySQL にロード中..."),
+                )
+                t0 = time.monotonic()
+                con = duckdb.connect(str(self.data_dir / "retail_dataset.duckdb"), read_only=True)
+                static_tables = [
+                    ("products", "product_id,manufacturer_id,department,product_category,is_food"),
+                    ("bg_price", "product_id,ym,unit_price,tax_rate"),
+                    ("coupons", "coupon_upc,product_id,campaign_id,manufacturer_id,disc_amount"),
+                    ("basket_input", "basket_id,line_no,household_id,store_id,sale_date,ym,product_id,quantity"),
+                    ("coupon_presented", "basket_id,coupon_upc,household_id,is_tier"),
+                ]
+                with self._connect(db=DB_NAME, autocommit=False) as conn:
+                    with conn.cursor() as c:
+                        c.execute("SET sql_log_bin=0")
+                        c.execute("SET unique_checks=0")
+                        c.execute("SET foreign_key_checks=0")
+                        try:
+                            total_static_rows = sum(
+                                int(con.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
+                                for tbl, _cols in static_tables
+                            )
+                            loaded_all = 0
+                            batch_size = 10000
+                            for idx, (tbl, cols) in enumerate(static_tables, 1):
+                                tbl_total = int(con.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
+                                col_count = len(cols.split(","))
+                                placeholders = ",".join(["%s"] * col_count)
+                                sql = f"INSERT INTO {tbl} ({cols}) VALUES ({placeholders})"
+                                duck_cur = con.execute(f"SELECT {cols} FROM {tbl}")
+                                tbl_loaded = 0
+                                while True:
+                                    chunk = duck_cur.fetchmany(batch_size)
+                                    if not chunk:
+                                        break
+                                    c.executemany(sql, chunk)
+                                    conn.commit()
+                                    tbl_loaded += len(chunk)
+                                    loaded_all += len(chunk)
+                                    tbl_pct = (tbl_loaded * 100.0 / max(1, tbl_total))
+                                    self._update_db_progress(
+                                        stage_index=2,
+                                        stage_name=bi("2/7 Loading Static Input Tables (DuckDB → MySQL)", "2/7 静的入力テーブルのロード (DuckDB → MySQL)"),
+                                        stage_detail=bi(
+                                            f"Loading {tbl}: {tbl_loaded:,} / {tbl_total:,} rows ({tbl_pct:.1f}%) — {idx}/{len(static_tables)}",
+                                            f"{tbl} ロード中: {tbl_loaded:,} / {tbl_total:,} 行 ({tbl_pct:.1f}%) — {idx}/{len(static_tables)}",
+                                        ),
+                                        percent=8.0 + (loaded_all / max(1, total_static_rows)) * 6.0,
+                                        stage_current=loaded_all,
+                                        stage_target=total_static_rows,
+                                    )
+                                self._update_db_progress(
+                                    stage_index=2,
+                                    stage_name=bi("2/7 Loading Static Input Tables (DuckDB → MySQL)", "2/7 静的入力テーブルのロード (DuckDB → MySQL)"),
+                                    stage_detail=bi(
+                                        f"Loaded {tbl} ({tbl_loaded:,} rows) — {idx}/{len(static_tables)}",
+                                        f"{tbl} ロード完了 ({tbl_loaded:,} 行) — {idx}/{len(static_tables)}",
+                                    ),
+                                    percent=8.0 + (loaded_all / max(1, total_static_rows)) * 6.0,
+                                    stage_current=loaded_all,
+                                    stage_target=total_static_rows,
+                                )
+                        finally:
+                            c.execute("SET foreign_key_checks=1")
+                            c.execute("SET unique_checks=1")
+                            conn.commit()
+                con.close()
+                timings["static_load"] = round(time.monotonic() - t0, 2)
 
-            # Stage 3: Execute pre-checkpoint CALLs (2024-04 .. 2024-09)
-            pre_calls = self.scenarios_list[0].pre_calls
-            self._update_db_progress(
-                stage_index=3,
-                stage_name=bi("3/7 Executing Pre-Checkpoint Transactions (2024-04 ~ 2024-09)", "3/7 チェックポイント前トランザクション実行 (2024-04 ~ 2024-09)"),
-                stage_detail=bi(f"Executing 0 / {len(pre_calls):,} tx...", f"0 / {len(pre_calls):,} tx 実行中..."),
-                percent=14.0,
-                stage_current=0,
-                stage_target=len(pre_calls),
-                log=bi(f"[3/7] Executing {len(pre_calls):,} pre-checkpoint transactions...", f"[3/7] チェックポイント前の {len(pre_calls):,} 件のトランザクションを実行中..."),
-            )
-            t0 = time.monotonic()
-            self._execute_calls_with_progress(
-                DB_NAME,
-                pre_calls,
-                log_bin=False,
-                progress_cb=lambda cur, tot: self._update_db_progress(
+                # Stage 3: Execute pre-checkpoint CALLs (2024-04 .. 2024-09)
+                self._update_db_progress(
                     stage_index=3,
                     stage_name=bi("3/7 Executing Pre-Checkpoint Transactions (2024-04 ~ 2024-09)", "3/7 チェックポイント前トランザクション実行 (2024-04 ~ 2024-09)"),
-                    stage_detail=bi(
-                        f"{cur:,} / {tot:,} tx completed ({cur * 100.0 / max(1, tot):.1f}%)",
-                        f"{cur:,} / {tot:,} tx 完了 ({cur * 100.0 / max(1, tot):.1f}%)",
+                    stage_detail=bi(f"Executing 0 / {len(pre_calls):,} tx...", f"0 / {len(pre_calls):,} tx 実行中..."),
+                    percent=14.0,
+                    stage_current=0,
+                    stage_target=len(pre_calls),
+                    log=bi(f"[3/7] Executing {len(pre_calls):,} pre-checkpoint transactions...", f"[3/7] チェックポイント前の {len(pre_calls):,} 件のトランザクションを実行中..."),
+                )
+                t0 = time.monotonic()
+                self._execute_calls_with_progress(
+                    DB_NAME,
+                    pre_calls,
+                    log_bin=False,
+                    progress_cb=lambda cur, tot: self._update_db_progress(
+                        stage_index=3,
+                        stage_name=bi("3/7 Executing Pre-Checkpoint Transactions (2024-04 ~ 2024-09)", "3/7 チェックポイント前トランザクション実行 (2024-04 ~ 2024-09)"),
+                        stage_detail=bi(
+                            f"{cur:,} / {tot:,} tx completed ({cur * 100.0 / max(1, tot):.1f}%)",
+                            f"{cur:,} / {tot:,} tx 完了 ({cur * 100.0 / max(1, tot):.1f}%)",
+                        ),
+                        percent=14.0 + (cur / max(1, tot)) * 24.0,
+                        stage_current=cur,
+                        stage_target=tot,
                     ),
-                    percent=14.0 + (cur / max(1, tot)) * 24.0,
-                    stage_current=cur,
-                    stage_target=tot,
-                ),
-            )
-            timings["pre_checkpoint"] = round(time.monotonic() - t0, 2)
+                )
+                timings["pre_checkpoint"] = round(time.monotonic() - t0, 2)
 
-            # Stage 4: Dump checkpoint.sql
-            self._update_db_progress(
-                stage_index=4,
-                stage_name=bi("4/7 Creating Checkpoint Snapshot (checkpoint.sql)", "4/7 チェックポイントスナップショット作成 (checkpoint.sql)"),
-                stage_detail=bi("Dumping checkpoint backup as of 2024-10-01...", "2024-10-01 時点のチェックポイントバックアップをダンプ中..."),
-                percent=40.0,
-                log=bi(
-                    f"[4/7] Pre-checkpoint done ({timings['pre_checkpoint']:.1f}s) → saving checkpoint.sql...",
-                    f"[4/7] チェックポイント前完了 ({timings['pre_checkpoint']:.1f}s) → checkpoint.sql を保存中...",
-                ),
-            )
-            t0 = time.monotonic()
-            checkpoint_sql = self.state_dir / "checkpoint.sql"
-            self._dump_db(DB_NAME, checkpoint_sql)
-            timings["checkpoint_dump"] = round(time.monotonic() - t0, 2)
-
-            # Stage 5: Execute combined faulty post-checkpoint CALLs with binlog ON
-            post_calls = self.scenarios_list[0].faulty_post_calls
-            with self._connect(db=DB_NAME) as conn:
-                with conn.cursor() as c:
-                    c.execute("FLUSH BINARY LOGS")
-                    c.execute("SHOW BINARY LOG STATUS")
-                    binlog_file = c.fetchone()[0]
-
-            self._update_db_progress(
-                stage_index=5,
-                stage_name=bi("5/7 Executing Post-Checkpoint Faulty DB Transactions (Binlog ON)", "5/7 チェックポイント後・単一障害DBトランザクション実行 (Binlog ON)"),
-                stage_detail=bi(f"Executing 0 / {len(post_calls):,} tx (with S1/S2/S3 faults)...", f"0 / {len(post_calls):,} tx 実行中 (S1・S2・S3 の障害を含む)..."),
-                percent=44.0,
-                stage_current=0,
-                stage_target=len(post_calls),
-                log=bi(
-                    f"[5/7] Executing {len(post_calls):,} post-checkpoint transactions (binlog={binlog_file})...",
-                    f"[5/7] チェックポイント後の {len(post_calls):,} 件のトランザクションを実行中 (binlog={binlog_file})...",
-                ),
-            )
-            t0 = time.monotonic()
-            self._execute_calls_with_progress(
-                DB_NAME,
-                post_calls,
-                log_bin=True,
-                progress_cb=lambda cur, tot: self._update_db_progress(
-                    stage_index=5,
-                    stage_name=bi("5/7 Executing Post-Checkpoint Faulty DB Transactions (Binlog ON)", "5/7 チェックポイント後・単一障害DBトランザクション実行 (Binlog ON)"),
-                    stage_detail=bi(
-                        f"{cur:,} / {tot:,} tx committed ({cur * 100.0 / max(1, tot):.1f}%)",
-                        f"{cur:,} / {tot:,} tx コミット済 ({cur * 100.0 / max(1, tot):.1f}%)",
+                # Stage 4: Dump checkpoint.sql
+                self._update_db_progress(
+                    stage_index=4,
+                    stage_name=bi("4/7 Creating Checkpoint Snapshot (checkpoint.sql)", "4/7 チェックポイントスナップショット作成 (checkpoint.sql)"),
+                    stage_detail=bi("Dumping checkpoint backup as of 2024-10-01...", "2024-10-01 時点のチェックポイントバックアップをダンプ中..."),
+                    percent=40.0,
+                    log=bi(
+                        f"[4/7] Pre-checkpoint done ({timings['pre_checkpoint']:.1f}s) → saving checkpoint.sql...",
+                        f"[4/7] チェックポイント前完了 ({timings['pre_checkpoint']:.1f}s) → checkpoint.sql を保存中...",
                     ),
-                    percent=44.0 + (cur / max(1, tot)) * 28.0,
-                    stage_current=cur,
-                    stage_target=tot,
-                ),
-            )
-            with self._connect(db=DB_NAME) as conn:
-                with conn.cursor() as c:
-                    c.execute("FLUSH BINARY LOGS")
-            timings["faulty_post"] = round(time.monotonic() - t0, 2)
+                )
+                t0 = time.monotonic()
+                checkpoint_sql = self.state_dir / "checkpoint.sql"
+                self._dump_db(DB_NAME, checkpoint_sql)
+                timings["checkpoint_dump"] = round(time.monotonic() - t0, 2)
+            else:
+                extract_procdefs(HERE / "procedures.sql", self.state_dir / "procdef")
 
-            # Copy binlog & dump latest.sql
-            shutil.copy2(self.mysql_dir / binlog_file, self.state_dir / binlog_file)
-            (self.state_dir / "workload.index").write_text(f"{binlog_file}\n", encoding="utf-8")
-            self._dump_db(DB_NAME, self.state_dir / "latest.sql")
-
-            # Stage 6: statelogd
             cfg_base = self._write_ultraverse_config(
                 "ultraverse.base.json",
                 disable_row_pruning=False,
                 transitive_row_selection=True,
                 keep_intermediate=True,
             )
-            self._update_db_progress(
-                stage_index=6,
-                stage_name=bi("6/7 Running statelogd (Binlog → .ultstatelog)", "6/7 statelogd 実行 (Binlog → .ultstatelog)"),
-                stage_detail=bi(
-                    f"Extracting state log (RW sets) for {len(post_calls):,} transactions...",
-                    f"{len(post_calls):,} 件のトランザクションの状態ログ (RW set) を抽出中...",
-                ),
-                percent=76.0,
-                stage_current=0,
-                stage_target=len(post_calls),
-                log=bi(
-                    f"[6/7] Faulty DB done ({timings['faulty_post']:.1f}s) → running statelogd...",
-                    f"[6/7] 障害DB構築完了 ({timings['faulty_post']:.1f}s) → statelogd を実行中...",
-                ),
-            )
-            t0 = time.monotonic()
-            self._run_ultraverse_cmd("statelogd", [str(ROOT / "build/src/statelogd"), "-c", str(cfg_base)])
-            timings["statelogd"] = round(time.monotonic() - t0, 2)
 
-            # Purge raw binlog after statelogd finishes
-            (self.state_dir / binlog_file).unlink(missing_ok=True)
-            try:
-                with self._connect() as conn:
+            if resume_from <= 5:
+                if resume_from == 5:
+                    self._update_db_progress(
+                        stage_index=5,
+                        stage_name=bi("5/7 Restoring checkpoint.sql before resuming", "5/7 再開のため checkpoint.sql を復元中"),
+                        stage_detail=bi("Restoring persisted checkpoint.sql into retail_demo...", "保存済み checkpoint.sql を retail_demo に復元中..."),
+                        percent=41.0,
+                        log=bi("[Resume 5/7] Skipping Stages 1-4; restoring checkpoint.sql...", "[再開 5/7] ステージ 1〜4 をスキップし checkpoint.sql を復元中..."),
+                    )
+                    t0 = time.monotonic()
+                    self._restore_sql_file(
+                        self.state_dir / "checkpoint.sql",
+                        DB_NAME,
+                        progress_cb=lambda sent, tot: self._update_db_progress(
+                            stage_index=5,
+                            stage_name=bi("5/7 Restoring checkpoint.sql before resuming", "5/7 再開のため checkpoint.sql を復元中"),
+                            stage_detail=bi(
+                                f"Restoring checkpoint.sql: {sent / (1024*1024):.1f} / {tot / (1024*1024):.1f} MB ({sent * 100.0 / max(1, tot):.1f}%)",
+                                f"checkpoint.sql 復元中: {sent / (1024*1024):.1f} / {tot / (1024*1024):.1f} MB ({sent * 100.0 / max(1, tot):.1f}%)",
+                            ),
+                            percent=41.0 + (sent / max(1, tot)) * 3.0,
+                        ),
+                    )
+                    timings["resume_restore_checkpoint"] = round(time.monotonic() - t0, 2)
+
+                # Stage 5: Execute combined faulty post-checkpoint CALLs with binlog ON
+                with self._connect(db=DB_NAME) as conn:
                     with conn.cursor() as c:
-                        c.execute("SHOW BINARY LOG STATUS")
-                        cur_bin = c.fetchone()[0]
-                        c.execute(f"PURGE BINARY LOGS TO '{cur_bin}'")
-            except Exception:
-                pass
+                        c.execute("FLUSH BINARY LOGS")
+                        binlog_file = self._current_binlog_file(c)
+
+                self._update_db_progress(
+                    stage_index=5,
+                    stage_name=bi("5/7 Executing Post-Checkpoint Faulty DB Transactions (Binlog ON)", "5/7 チェックポイント後・単一障害DBトランザクション実行 (Binlog ON)"),
+                    stage_detail=bi(f"Executing 0 / {len(post_calls):,} tx (with S1/S2/S3 faults)...", f"0 / {len(post_calls):,} tx 実行中 (S1・S2・S3 の障害を含む)..."),
+                    percent=44.0,
+                    stage_current=0,
+                    stage_target=len(post_calls),
+                    log=bi(
+                        f"[5/7] Executing {len(post_calls):,} post-checkpoint transactions (binlog={binlog_file})...",
+                        f"[5/7] チェックポイント後の {len(post_calls):,} 件のトランザクションを実行中 (binlog={binlog_file})...",
+                    ),
+                )
+                t0 = time.monotonic()
+                self._execute_calls_with_progress(
+                    DB_NAME,
+                    post_calls,
+                    log_bin=True,
+                    progress_cb=lambda cur, tot: self._update_db_progress(
+                        stage_index=5,
+                        stage_name=bi("5/7 Executing Post-Checkpoint Faulty DB Transactions (Binlog ON)", "5/7 チェックポイント後・単一障害DBトランザクション実行 (Binlog ON)"),
+                        stage_detail=bi(
+                            f"{cur:,} / {tot:,} tx committed ({cur * 100.0 / max(1, tot):.1f}%)",
+                            f"{cur:,} / {tot:,} tx コミット済 ({cur * 100.0 / max(1, tot):.1f}%)",
+                        ),
+                        percent=44.0 + (cur / max(1, tot)) * 28.0,
+                        stage_current=cur,
+                        stage_target=tot,
+                    ),
+                )
+                with self._connect(db=DB_NAME) as conn:
+                    with conn.cursor() as c:
+                        c.execute("FLUSH BINARY LOGS")
+                timings["faulty_post"] = round(time.monotonic() - t0, 2)
+
+                # Copy binlog & dump latest.sql
+                shutil.copy2(self.mysql_dir / binlog_file, self.state_dir / binlog_file)
+                (self.state_dir / "workload.index").write_text(f"{binlog_file}\n", encoding="utf-8")
+                self._dump_db(DB_NAME, self.state_dir / "latest.sql")
+
+                # Stage 6: statelogd
+                self._update_db_progress(
+                    stage_index=6,
+                    stage_name=bi("6/7 Running statelogd (Binlog → .ultstatelog)", "6/7 statelogd 実行 (Binlog → .ultstatelog)"),
+                    stage_detail=bi(
+                        f"Extracting state log (RW sets) for {len(post_calls):,} transactions...",
+                        f"{len(post_calls):,} 件のトランザクションの状態ログ (RW set) を抽出中...",
+                    ),
+                    percent=76.0,
+                    stage_current=0,
+                    stage_target=len(post_calls),
+                    log=bi(
+                        f"[6/7] Faulty DB done ({timings['faulty_post']:.1f}s) → running statelogd...",
+                        f"[6/7] 障害DB構築完了 ({timings['faulty_post']:.1f}s) → statelogd を実行中...",
+                    ),
+                )
+                t0 = time.monotonic()
+                self._run_ultraverse_cmd("statelogd", [str(ROOT / "build/src/statelogd"), "-c", str(cfg_base)])
+                timings["statelogd"] = round(time.monotonic() - t0, 2)
+
+                # Purge raw binlog after statelogd finishes
+                (self.state_dir / binlog_file).unlink(missing_ok=True)
+                try:
+                    with self._connect() as conn:
+                        with conn.cursor() as c:
+                            cur_bin = self._current_binlog_file(c)
+                            c.execute(f"PURGE BINARY LOGS TO '{cur_bin}'")
+                except Exception:
+                    pass
+            else:
+                # Resuming in Stage 7: make sure retail_demo is populated in MySQL
+                db_ready_in_mysql = False
+                try:
+                    with self._connect() as conn:
+                        with conn.cursor() as c:
+                            c.execute("SHOW DATABASES LIKE %s", (DB_NAME,))
+                            if c.fetchone():
+                                c.execute(f"SHOW TABLES FROM `{DB_NAME}`")
+                                tbls = {r[0] for r in c.fetchall()}
+                                if ALLOWED_TABLE_NAMES.issubset(tbls):
+                                    db_ready_in_mysql = True
+                except Exception:
+                    db_ready_in_mysql = False
+                if not db_ready_in_mysql:
+                    self._update_db_progress(
+                        stage_index=7,
+                        stage_name=bi("7/7 Restoring latest.sql before resuming", "7/7 再開のため latest.sql を復元中"),
+                        stage_detail=bi("Restoring persisted latest.sql into retail_demo...", "保存済み latest.sql を retail_demo に復元中..."),
+                        percent=82.0,
+                        log=bi("[Resume 7/7] Restoring latest.sql into retail_demo...", "[再開 7/7] latest.sql を retail_demo に復元中..."),
+                    )
+                    self._restore_sql_file(self.state_dir / "latest.sql", DB_NAME)
 
             # Stage 7: make_cluster + prepare-common
-            self._update_db_progress(
-                stage_index=7,
-                stage_name=bi("7/7 Running make_cluster & prepare-common", "7/7 make_cluster および prepare-common 実行"),
-                stage_detail=bi("Building key cluster indices (.ultcluster, .ultindex)...", "キークラスタインデックス (.ultcluster, .ultindex) を生成中..."),
-                percent=84.0,
-                stage_current=1,
-                stage_target=2,
-                log=bi(
-                    f"[7/7] statelogd done ({timings['statelogd']:.1f}s) → running make_cluster...",
-                    f"[7/7] statelogd 完了 ({timings['statelogd']:.1f}s) → make_cluster を実行中...",
-                ),
-            )
-            t0 = time.monotonic()
-            self._run_ultraverse_cmd(
-                "make_cluster",
-                [str(ROOT / "build/src/db_state_change"), str(cfg_base), "make_cluster"],
-            )
-            timings["make_cluster"] = round(time.monotonic() - t0, 2)
+            if resume_from <= 71:
+                self._update_db_progress(
+                    stage_index=7,
+                    stage_name=bi("7/7 Running make_cluster & prepare-common", "7/7 make_cluster および prepare-common 実行"),
+                    stage_detail=bi("Building key cluster indices (.ultcluster, .ultindex)...", "キークラスタインデックス (.ultcluster, .ultindex) を生成中..."),
+                    percent=84.0,
+                    stage_current=1,
+                    stage_target=2,
+                    log=bi(
+                        "[7/7] Running make_cluster...",
+                        "[7/7] make_cluster を実行中...",
+                    ),
+                )
+                t0 = time.monotonic()
+                self._run_ultraverse_cmd(
+                    "make_cluster",
+                    [str(ROOT / "build/src/db_state_change"), str(cfg_base), "make_cluster"],
+                )
+                timings["make_cluster"] = round(time.monotonic() - t0, 2)
 
             self._update_db_progress(
                 stage_index=7,
@@ -1024,8 +1204,8 @@ class DemoBackend:
                 stage_current=2,
                 stage_target=2,
                 log=bi(
-                    f"[7/7] make_cluster done ({timings['make_cluster']:.1f}s) → running prepare-common...",
-                    f"[7/7] make_cluster 完了 ({timings['make_cluster']:.1f}s) → prepare-common を実行中...",
+                    "[7/7] Running prepare-common...",
+                    "[7/7] prepare-common を実行中...",
                 ),
             )
             t0 = time.monotonic()
@@ -2549,7 +2729,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
           <h2 id="dbCreateTitle" style="margin-bottom:4px;">Database &amp; Ultraverse Pre-Analysis Preparation</h2>
           <p id="dbCreateDesc" class="muted" style="margin:0;"></p>
         </div>
-        <button id="btnCreateDb" class="btn btn-primary" onclick="triggerCreateDb()">Create DB</button>
+        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+          <button id="btnResumeDb" class="btn btn-success" onclick="triggerResumeDb()" style="display:none;">Resume</button>
+          <button id="btnCreateDb" class="btn btn-primary" onclick="triggerCreateDb()">Create DB</button>
+        </div>
       </div>
 
       <div class="progress-wrap" id="dbProgressBox">
@@ -2766,6 +2949,8 @@ const I18N = {
     btnCreateDb: "Create DB",
     btnRecreateDb: "Re-create DB",
     btnCreatingDb: "Creating...",
+    btnResumeDb: "Resume",
+    resumeTip: (lbl) => `Resume from ${lbl}`,
     confirmRecreateDb: "Delete the existing database and all Ultraverse pre-analysis data and rebuild from scratch?",
     dbChecking: "Checking status...",
     elapsed: (sec) => `Elapsed: ${sec.toFixed(1)}s`,
@@ -2929,6 +3114,8 @@ const I18N = {
     btnCreateDb: "DB作成",
     btnRecreateDb: "DB再作成",
     btnCreatingDb: "作成中...",
+    btnResumeDb: "再開",
+    resumeTip: (lbl) => `${lbl} から再開`,
     confirmRecreateDb: "既存の DB および Ultraverse 事前データをすべて削除し、最初から再作成しますか？",
     dbChecking: "状態を確認中...",
     elapsed: (sec) => `経過時間: ${sec.toFixed(1)}秒`,
@@ -3309,10 +3496,12 @@ async function loadMoreTableRows(resetTable = false, savedX = null, savedY = nul
 async function triggerCreateDb() {
   const tr = T();
   const btn = document.getElementById("btnCreateDb");
+  const resumeBtn = document.getElementById("btnResumeDb");
   if (dbReady) {
     if (!confirm(tr.confirmRecreateDb)) return;
   }
   btn.disabled = true;
+  resumeBtn.disabled = true;
   selectedTable = null;
   document.getElementById("tableViewerSection").style.display = "none";
   try {
@@ -3321,6 +3510,24 @@ async function triggerCreateDb() {
   } catch (e) {
     alert(e.message);
     btn.disabled = false;
+    resumeBtn.disabled = false;
+  }
+}
+
+async function triggerResumeDb() {
+  const btn = document.getElementById("btnCreateDb");
+  const resumeBtn = document.getElementById("btnResumeDb");
+  btn.disabled = true;
+  resumeBtn.disabled = true;
+  selectedTable = null;
+  document.getElementById("tableViewerSection").style.display = "none";
+  try {
+    await fetchJson("/api/db/resume", { method: "POST" });
+    await pollDbStatus();
+  } catch (e) {
+    alert(e.message);
+    btn.disabled = false;
+    resumeBtn.disabled = false;
   }
 }
 
@@ -3346,15 +3553,26 @@ function renderDbStatus(st, forceRadios = false) {
   }
 
   const btn = document.getElementById("btnCreateDb");
+  const resumeBtn = document.getElementById("btnResumeDb");
   if (st.state === "creating") {
     btn.textContent = tr.btnCreatingDb;
     btn.disabled = true;
+    resumeBtn.style.display = "none";
   } else if (st.state === "ready") {
     btn.textContent = tr.btnRecreateDb;
     btn.disabled = false;
+    resumeBtn.style.display = "none";
   } else {
     btn.textContent = tr.btnCreateDb;
     btn.disabled = false;
+    if (st.can_resume) {
+      resumeBtn.style.display = "inline-flex";
+      resumeBtn.disabled = false;
+      resumeBtn.textContent = tr.btnResumeDb;
+      resumeBtn.title = st.resume_label ? tr.resumeTip(L(st.resume_label)) : tr.btnResumeDb;
+    } else {
+      resumeBtn.style.display = "none";
+    }
   }
 
   document.getElementById("dbStageName").textContent = L(st.stage_name) || "-";
@@ -3759,7 +3977,10 @@ def make_handler(backend: DemoBackend) -> type[BaseHTTPRequestHandler]:
             try:
                 body = self._read_json_body()
                 if path == "/api/db/create":
-                    ok, msg = backend.start_create_db()
+                    ok, msg = backend.start_create_db(resume=bool(body.get("resume", False)))
+                    self._send_json({"ok": ok, "message": msg, "error": None if ok else msg}, status=HTTPStatus.OK if ok else HTTPStatus.CONFLICT)
+                elif path == "/api/db/resume":
+                    ok, msg = backend.start_create_db(resume=True)
                     self._send_json({"ok": ok, "message": msg, "error": None if ok else msg}, status=HTTPStatus.OK if ok else HTTPStatus.CONFLICT)
                 elif path == "/api/whatif/load":
                     ok, msg = backend.start_load_checkpoint(str(body.get("scenario", "")), str(body.get("mode", "")))
