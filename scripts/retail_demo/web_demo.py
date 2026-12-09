@@ -240,6 +240,7 @@ class DemoBackend:
         self.server: subprocess.Popen[bytes] | None = None
         self.server_log = None
         self.pb = None
+        self.boot_id = f"{os.getpid()}_{time.time_ns()}"
 
         self.lock = threading.RLock()
         self.db_status: dict[str, Any] = {
@@ -1376,6 +1377,7 @@ class DemoBackend:
         with self.lock:
             db_ready = self.db_status["state"] == "ready"
             out: dict[str, Any] = {
+                "server_boot_id": self.boot_id,
                 "db_ready": db_ready,
                 "active_scenario": self.active_whatif_scenario,
                 "scenarios": {},
@@ -1535,17 +1537,25 @@ class DemoBackend:
                 prep_thread.start()
 
             def on_load_progress(sent: int, total: int) -> None:
-                pct = (sent / max(1, total)) * 100.0
+                pct = min(99.0, (sent / max(1, total)) * 99.0)
                 mb_sent = sent / (1024 * 1024)
                 mb_tot = total / (1024 * 1024)
                 with self.lock:
                     st.percent = pct
-                    st.message = bi(
-                        f"Loading checkpoint.sql: {mb_sent:.1f} / {mb_tot:.1f} MB ({pct:.1f}%)"
-                        + (" · running prepare-unique concurrently" if mode == "ultraverse" else ""),
-                        f"checkpoint.sql 読込中: {mb_sent:.1f} / {mb_tot:.1f} MB ({pct:.1f}%)"
-                        + (" · prepare-unique 同時実行中" if mode == "ultraverse" else ""),
-                    )
+                    if sent >= total:
+                        st.message = bi(
+                            f"Finalizing checkpoint import ({mb_tot:.1f} MB)..."
+                            + (" · waiting for prepare-unique" if mode == "ultraverse" else ""),
+                            f"チェックポイントのインポートを完了処理中 ({mb_tot:.1f} MB)..."
+                            + (" · prepare-unique 完了待ち" if mode == "ultraverse" else ""),
+                        )
+                    else:
+                        st.message = bi(
+                            f"Loading checkpoint.sql: {mb_sent:.1f} / {mb_tot:.1f} MB ({pct:.1f}%)"
+                            + (" · running prepare-unique concurrently" if mode == "ultraverse" else ""),
+                            f"checkpoint.sql 読込中: {mb_sent:.1f} / {mb_tot:.1f} MB ({pct:.1f}%)"
+                            + (" · prepare-unique 同時実行中" if mode == "ultraverse" else ""),
+                        )
 
             self._restore_sql_file(
                 self.state_dir / "checkpoint.sql",
@@ -3240,6 +3250,11 @@ let tableLoadSeq = 0;
 let pendingTableClickScroll = null;
 const knownResultSeqByScenario = { S1: -1, S2: -1, S3: -1 };
 const cachedLastResultByScenario = { S1: null, S2: null, S3: null };
+let lastServerBootId = null;
+let dbPollReqSeq = 0;
+let dbPollAppliedSeq = 0;
+let whatifPollReqSeq = 0;
+let whatifPollAppliedSeq = 0;
 
 // Diff pagination state
 let diffVisibleCountByTable = {};
@@ -3327,14 +3342,20 @@ function onModeRadioChange(val) {
   renderWhatifState();
 }
 
-async function fetchJson(url, opts = {}) {
-  const res = await fetch(url, opts);
-  const data = await res.json();
-  if (!res.ok) {
-    const errMsg = L(data.error || data.message) || `HTTP ${res.status}`;
-    throw new Error(errMsg);
+async function fetchJson(url, opts = {}, timeoutMs = 15000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { ...opts, signal: controller.signal });
+    const data = await res.json();
+    if (!res.ok) {
+      const errMsg = L(data.error || data.message) || `HTTP ${res.status}`;
+      throw new Error(errMsg);
+    }
+    return data;
+  } finally {
+    clearTimeout(timer);
   }
-  return data;
 }
 
 // -------------------- Dataset Description --------------------
@@ -3606,8 +3627,11 @@ function renderDbStatus(st, forceRadios = false) {
 }
 
 async function pollDbStatus() {
+  const myReq = ++dbPollReqSeq;
   try {
-    const st = await fetchJson("/api/db/status");
+    const st = await fetchJson("/api/db/status", {}, 5000);
+    if (myReq < dbPollAppliedSeq) return;
+    dbPollAppliedSeq = myReq;
     lastDbStatus = st;
     renderDbStatus(st, false);
   } catch (e) {
@@ -3630,20 +3654,41 @@ function renderScenarioHeader() {
 }
 
 async function pollWhatifStatus() {
+  const myReq = ++whatifPollReqSeq;
   try {
+    // Only send known_seq when our local cache is guaranteed consistent with it
     const seqParam = Object.entries(knownResultSeqByScenario)
-      .map(([k, v]) => `${k}:${v}`)
+      .map(([k, v]) => {
+        const usable = (v === 0) || (v > 0 && cachedLastResultByScenario[k] !== null);
+        return `${k}:${usable ? v : -1}`;
+      })
       .join(",");
-    const snap = await fetchJson(`/api/whatif/status?known_seq=${encodeURIComponent(seqParam)}`);
+    const snap = await fetchJson(`/api/whatif/status?known_seq=${encodeURIComponent(seqParam)}`, {}, 5000);
+    // Drop stale out-of-order responses (critical over remote/high-latency links)
+    if (myReq < whatifPollAppliedSeq) return;
+    whatifPollAppliedSeq = myReq;
+
+    if (snap.server_boot_id && lastServerBootId && snap.server_boot_id !== lastServerBootId) {
+      for (const k of Object.keys(knownResultSeqByScenario)) {
+        knownResultSeqByScenario[k] = -1;
+        cachedLastResultByScenario[k] = null;
+      }
+      lastRenderedResultKey = null;
+    }
+    if (snap.server_boot_id) lastServerBootId = snap.server_boot_id;
+
     if (snap && snap.scenarios) {
       for (const [scName, scSt] of Object.entries(snap.scenarios)) {
+        const srvSeq = typeof scSt.result_seq === "number" ? scSt.result_seq : 0;
         if (scSt.last_result_unchanged) {
+          if (srvSeq > 0 && cachedLastResultByScenario[scName] === null) {
+            // Self-heal: force full result fetch on the next 0.1s poll
+            knownResultSeqByScenario[scName] = -1;
+          }
           scSt.last_result = cachedLastResultByScenario[scName] ?? null;
         } else {
           cachedLastResultByScenario[scName] = scSt.last_result ?? null;
-          if (typeof scSt.result_seq === "number") {
-            knownResultSeqByScenario[scName] = scSt.result_seq;
-          }
+          knownResultSeqByScenario[scName] = srvSeq;
         }
       }
     }
@@ -3849,11 +3894,13 @@ function showMoreDiff(tIdx) {
 }
 
 async function onWhatifActionClick() {
+  const btn = document.getElementById("btnWhatifAction");
   const st = whatifStatusSnapshot?.scenarios?.[currentScenario];
   const selectedMode = selectedModeByScenario[currentScenario] || "ultraverse";
   const status = st ? st.status : "idle";
   const effectiveStatus = (status === "loaded" && st.loaded_mode !== selectedMode) ? "idle" : status;
 
+  btn.disabled = true;
   try {
     if (effectiveStatus === "loading" || effectiveStatus === "replaying") {
       await fetchJson("/api/whatif/cancel", {
@@ -3877,6 +3924,7 @@ async function onWhatifActionClick() {
     await pollWhatifStatus();
   } catch (e) {
     alert(e.message);
+    renderWhatifState();
   }
 }
 
@@ -3884,10 +3932,13 @@ async function onWhatifActionClick() {
 (async () => {
   applyStaticTranslations();
   await loadDatasetInfo();
-  await Promise.all([pollDbStatus(), pollWhatifStatus()]);
+  await Promise.allSettled([pollDbStatus(), pollWhatifStatus()]);
   async function pollTick() {
-    await Promise.all([pollDbStatus(), pollWhatifStatus()]);
-    setTimeout(pollTick, 100);
+    try {
+      await Promise.allSettled([pollDbStatus(), pollWhatifStatus()]);
+    } finally {
+      setTimeout(pollTick, 100);
+    }
   }
   setTimeout(pollTick, 100);
 })();
